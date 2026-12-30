@@ -142,6 +142,7 @@ func (h *AuthorizeHandler) ServeHTTP(reqCtx request.RequestContext) {
 		return
 	}
 
+	setStateCookie(w, req.State)
 	http.Redirect(w, r, authorizeURL, http.StatusFound)
 }
 
@@ -157,6 +158,9 @@ type CallbackHandler struct {
 	Tokens      TokenIssuer
 	Dispatcher  CallbackDispatcher
 	RedirectURI string
+	// AppAllowsRegistration reads the registration switch of the
+	// application. New users need this one and the switch of the provider.
+	AppAllowsRegistration func(appID string) (bool, error)
 }
 
 func (h *CallbackHandler) ServeHTTP(reqCtx request.RequestContext) {
@@ -182,6 +186,12 @@ func (h *CallbackHandler) ServeHTTP(reqCtx request.RequestContext) {
 		response.ErrorResponse(w, http.StatusBadRequest, "missing code or state")
 		return
 	}
+
+	if !hasStateCookie(r, state) {
+		response.ErrorResponse(w, http.StatusBadRequest, "this sign-in was started in another browser")
+		return
+	}
+	deleteStateCookie(w, state)
 
 	authReq, err := h.State.ConsumeAuthRequest(state)
 	if err != nil {
@@ -229,13 +239,15 @@ func (h *CallbackHandler) ServeHTTP(reqCtx request.RequestContext) {
 	// The adapter must stamp Provider, but belt-and-braces.
 	identity.Provider = entity.Provider(providerStr)
 
-	// The app-level registration flag would need a DB read; for
-	// this first cut we trust the provider-level flag to veto
-	// appropriately. Wiring the app-level flag is a follow-up.
+	allowRegistration, err := h.AppAllowsRegistration(appID)
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to read registration config")
+		return
+	}
 	userID, _, err := ResolveLogin(identity, *cfg, AppSettings{
 		ApplicationID:     appID,
 		OrganizationID:    orgID,
-		AllowRegistration: cfg.AllowRegistration,
+		AllowRegistration: allowRegistration,
 	}, h.Linker)
 	if err != nil {
 		response.ErrorResponse(w, http.StatusForbidden, err.Error())

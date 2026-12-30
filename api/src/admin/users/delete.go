@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/a-digi/coco-lift/resource/uri"
+	"github.com/a-digi/coco-iam/src/admin/acl"
 	user_entity "github.com/a-digi/coco-iam/src/admin/users/entity"
 	"github.com/a-digi/coco-iam/src/admin/users/validator"
 	jwt_token "github.com/a-digi/coco-iam/src/auth/security/jwt"
@@ -91,6 +92,10 @@ func CustomDeleteUserHandler(reqCtx request.RequestContext) {
 			response.ErrorResponse(w, http.StatusForbidden, "cannot delete the last super admin")
 			return
 		}
+	}
+
+	if !acl.CallerMayChange(reqCtx, w, existingUser.ID, existingUser.IsSuperAdmin) {
+		return
 	}
 
 	tokenPayload, err := jwt_token.CreateJWTTokenFromHeaders(r.Header)

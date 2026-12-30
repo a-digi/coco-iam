@@ -325,8 +325,28 @@ func TestMicrosoft_FetchIdentity_MapsClaims(t *testing.T) {
 		t.Fatalf("FetchIdentity: %v", err)
 	}
 	if id.Sub != "msft-sub-1" || id.Email != "bob@contoso.com" ||
-		id.FirstName != "Bob" || !id.EmailVerified {
+		id.FirstName != "Bob" {
 		t.Errorf("mapped wrong: %+v", id)
+	}
+}
+
+func TestMicrosoft_EmailIsOnlyVerifiedInAFixedTenant(t *testing.T) {
+	m := newMockIdP(t)
+	m.userHandler = func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "1", "email": "bob@contoso.com"})
+	}
+	for tokenURL, want := range map[string]bool{
+		"": false,
+		"https://login.microsoftonline.com/common/oauth2/v2.0/token":        false,
+		"https://login.microsoftonline.com/Organizations/oauth2/v2.0/token": false,
+		"https://login.microsoftonline.com/consumers/oauth2/v2.0/token":     false,
+		"https://login.microsoftonline.com/contoso.com/oauth2/v2.0/token":   true,
+	} {
+		cfg := entity.ProviderConfig{UserinfoURL: m.URL() + "/user", TokenURL: tokenURL}
+		id, err := (&MicrosoftResolver{Client: m.server.Client()}).FetchIdentity(context.Background(), cfg, "AT", "")
+		if err != nil || id.EmailVerified != want {
+			t.Errorf("%q: want verified %v, got %v %v", tokenURL, want, id.EmailVerified, err)
+		}
 	}
 }
 

@@ -15,6 +15,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+
+	"github.com/a-digi/coco-iam/src/auth/crypto/secretbox"
 )
 
 var (
@@ -52,6 +54,10 @@ func (r *OrgMailAccountsPersistentRepo) Create(a OrgMailAccountWrite) (string, e
 	if a.ID == "" {
 		a.ID = newUUID()
 	}
+	password, err := secretbox.EncryptMarked(a.Password)
+	if err != nil {
+		return "", fmt.Errorf("org mail account: encrypt password: %w", err)
+	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return "", fmt.Errorf("org mail account: begin tx: %w", err)
@@ -68,7 +74,7 @@ func (r *OrgMailAccountsPersistentRepo) Create(a OrgMailAccountWrite) (string, e
 		`INSERT INTO org_mail_smtp_accounts
 		 (id, name, host, port, username, password, from_name, from_email, use_tls, is_active, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-		a.ID, a.Name, a.Host, a.Port, a.Username, a.Password, a.FromName, a.FromEmail, a.UseTLS, a.IsActive,
+		a.ID, a.Name, a.Host, a.Port, a.Username, password, a.FromName, a.FromEmail, a.UseTLS, a.IsActive,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -87,11 +93,15 @@ func (r *OrgMailAccountsPersistentRepo) Create(a OrgMailAccountWrite) (string, e
 // (via the query repo) — this method does a full write, not a partial
 // merge, keeping this package independent of the query package.
 func (r *OrgMailAccountsPersistentRepo) Update(a OrgMailAccountWrite) error {
+	password, err := secretbox.EncryptMarked(a.Password)
+	if err != nil {
+		return fmt.Errorf("org mail account: encrypt password: %w", err)
+	}
 	res, err := r.db.Exec(
 		`UPDATE org_mail_smtp_accounts
 		 SET host = ?, port = ?, username = ?, password = ?, from_name = ?, from_email = ?, use_tls = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`,
-		a.Host, a.Port, a.Username, a.Password, a.FromName, a.FromEmail, a.UseTLS, a.ID,
+		a.Host, a.Port, a.Username, password, a.FromName, a.FromEmail, a.UseTLS, a.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("org mail account: update: %w", err)

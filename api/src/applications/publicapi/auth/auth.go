@@ -191,7 +191,11 @@ func Authenticate(reqCtx request.RequestContext, requiredScope string) *Caller {
 	// fresh from the DB so revocations take effect immediately;
 	// downstream services that trust the JWT get a point-in-time
 	// snapshot via the `resource_ids` claim.
-	resourceIDs := loadResourceIDs(orgDB, appID, sub)
+	resourceIDs, err := loadResourceIDs(orgDB, appID)
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to read the limits of the scopes")
+		return nil
+	}
 
 	return &Caller{
 		ApplicationID:  appID,
@@ -298,43 +302,21 @@ func loadGrantable(orgDB *sql.DB, appID, userID string) []string {
 	return out
 }
 
-// loadResourceIDs returns the effective per-scope id allow-lists for
-// the caller. Both ACL roles and the application_scopes catalog now
-// live in the per-org DB.
-func loadResourceIDs(orgDB *sql.DB, appID, userID string) map[string][]string {
+// loadResourceIDs returns the id allow-lists of all scopes of the
+// application. A limit belongs to the scope, so it does not matter if the
+// caller has the scope directly or through a group. An unreadable limit
+// allows no id.
+func loadResourceIDs(orgDB *sql.DB, appID string) (map[string][]string, error) {
 	if orgDB == nil {
-		return nil
-	}
-	var rolesRaw []byte
-	if err := orgDB.QueryRow(
-		`SELECT roles FROM application_user_acl
-		 WHERE application_id = ? AND user_id = ? AND is_active = TRUE
-		 LIMIT 1`,
-		appID, userID,
-	).Scan(&rolesRaw); err != nil {
-		return nil
-	}
-	var roles []string
-	if err := json.Unmarshal(rolesRaw, &roles); err != nil || len(roles) == 0 {
-		return nil
-	}
-	placeholders := "?"
-	for i := 1; i < len(roles); i++ {
-		placeholders += ",?"
-	}
-	args := make([]interface{}, 0, len(roles)+1)
-	args = append(args, appID)
-	for _, r := range roles {
-		args = append(args, r)
+		return nil, errors.New("org database unavailable")
 	}
 	rows, err := orgDB.Query(
 		`SELECT scope_id, resource_ids FROM application_scopes
-		 WHERE application_id = ? AND is_active = TRUE
-		   AND scope_id IN (`+placeholders+`)`,
-		args...,
+		 WHERE application_id = ? AND is_active = TRUE`,
+		appID,
 	)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	out := map[string][]string{}
@@ -342,19 +324,19 @@ func loadResourceIDs(orgDB *sql.DB, appID, userID string) map[string][]string {
 		var scope string
 		var raw []byte
 		if err := rows.Scan(&scope, &raw); err != nil {
-			continue
+			return nil, err
 		}
 		if len(raw) == 0 {
 			continue
 		}
 		var ids []string
-		if err := json.Unmarshal(raw, &ids); err != nil || len(ids) == 0 {
+		if err := json.Unmarshal(raw, &ids); err != nil {
+			out[scope] = []string{}
 			continue
 		}
-		out[scope] = ids
+		if len(ids) > 0 {
+			out[scope] = ids
+		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return out, rows.Err()
 }

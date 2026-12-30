@@ -4,9 +4,14 @@ package persistent
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
+
+// ErrAlreadyEnabled signals that MFA is enabled and must be disabled before
+// a new enrollment.
+var ErrAlreadyEnabled = errors.New("admin-mfa: already enabled")
 
 type AdminMfaPersistentRepo struct {
 	db *sql.DB
@@ -17,12 +22,11 @@ func NewAdminMfaPersistentRepo(db *sql.DB) *AdminMfaPersistentRepo {
 }
 
 // UpsertPendingSecret writes a freshly-generated secret for /enroll,
-// replacing any prior pending or confirmed state — is_enabled is
-// reset to false (a re-enroll before confirming, or re-enrolling
-// after disabling, always starts from a clean slate) and the failure
-// counter/lockout are cleared along with it.
+// replacing any prior pending secret. It returns ErrAlreadyEnabled while
+// MFA is enabled, because a new enrollment would switch the second factor
+// off without the password.
 func (r *AdminMfaPersistentRepo) UpsertPendingSecret(adminUserID, secretEnc string) error {
-	_, err := r.db.Exec(
+	res, err := r.db.Exec(
 		`INSERT INTO admin_user_mfa
 		   (admin_user_id, secret_enc, is_enabled, enrolled_at, confirmed_at, failed_attempts, locked_until, updated_at)
 		 VALUES (?, ?, FALSE, CURRENT_TIMESTAMP, NULL, 0, NULL, CURRENT_TIMESTAMP)
@@ -33,23 +37,31 @@ func (r *AdminMfaPersistentRepo) UpsertPendingSecret(adminUserID, secretEnc stri
 		   confirmed_at = NULL,
 		   failed_attempts = 0,
 		   locked_until = NULL,
-		   updated_at = CURRENT_TIMESTAMP`,
+		   last_used_step = 0,
+		   updated_at = CURRENT_TIMESTAMP
+		 WHERE admin_user_mfa.is_enabled = FALSE`,
 		adminUserID, secretEnc,
 	)
 	if err != nil {
 		return fmt.Errorf("admin-mfa: upsert pending secret: %w", err)
 	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("admin-mfa: upsert pending secret: rows affected: %w", err)
+	} else if n == 0 {
+		return ErrAlreadyEnabled
+	}
 	return nil
 }
 
 // Confirm marks enrollment complete after a valid code was presented
-// to /confirm.
-func (r *AdminMfaPersistentRepo) Confirm(adminUserID string) error {
+// to /confirm. The code belongs to secretEnc and to the time step step, and
+// cannot be used again.
+func (r *AdminMfaPersistentRepo) Confirm(adminUserID, secretEnc string, step int64) error {
 	res, err := r.db.Exec(
 		`UPDATE admin_user_mfa
-		    SET is_enabled = TRUE, confirmed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-		  WHERE admin_user_id = ?`,
-		adminUserID,
+		    SET is_enabled = TRUE, last_used_step = ?, confirmed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+		  WHERE admin_user_id = ? AND secret_enc = ? AND is_enabled = FALSE`,
+		step, adminUserID, secretEnc,
 	)
 	if err != nil {
 		return fmt.Errorf("admin-mfa: confirm: %w", err)
@@ -80,24 +92,45 @@ func (r *AdminMfaPersistentRepo) Disable(adminUserID string) error {
 	return nil
 }
 
-// RecordFailedAttempt increments the failure counter and, if
-// lockUntil is non-nil, sets locked_until — the caller decides the
-// threshold/backoff policy, this just persists the outcome.
-func (r *AdminMfaPersistentRepo) RecordFailedAttempt(adminUserID string, lockUntil *time.Time) error {
-	var lockedUntilArg interface{}
-	if lockUntil != nil {
-		lockedUntilArg = lockUntil.UTC().Format("2006-01-02 15:04:05")
-	}
-	_, err := r.db.Exec(
+// CountAttempt counts one attempt before the code is checked, and locks the
+// account at maxAttempts until lockUntil. It returns false if the account is
+// locked. Check and count are one statement, so many attempts at the same
+// time cannot get past the limit.
+func (r *AdminMfaPersistentRepo) CountAttempt(adminUserID string, maxAttempts int, now, lockUntil time.Time) (bool, error) {
+	const format = "2006-01-02 15:04:05"
+	res, err := r.db.Exec(
 		`UPDATE admin_user_mfa
-		    SET failed_attempts = failed_attempts + 1, locked_until = COALESCE(?, locked_until), updated_at = CURRENT_TIMESTAMP
-		  WHERE admin_user_id = ?`,
-		lockedUntilArg, adminUserID,
+		    SET failed_attempts = failed_attempts + 1,
+		        locked_until = CASE WHEN failed_attempts + 1 >= ? THEN ? ELSE locked_until END,
+		        updated_at = CURRENT_TIMESTAMP
+		  WHERE admin_user_id = ? AND is_enabled = TRUE AND (locked_until IS NULL OR locked_until <= ?)`,
+		maxAttempts, lockUntil.UTC().Format(format), adminUserID, now.UTC().Format(format),
 	)
 	if err != nil {
-		return fmt.Errorf("admin-mfa: record failed attempt: %w", err)
+		return false, fmt.Errorf("admin-mfa: count attempt: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("admin-mfa: count attempt: rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// UseStep marks the code of the time step as used. It returns false if this
+// code or a newer one was used before.
+func (r *AdminMfaPersistentRepo) UseStep(adminUserID string, step int64) (bool, error) {
+	res, err := r.db.Exec(
+		`UPDATE admin_user_mfa SET last_used_step = ? WHERE admin_user_id = ? AND last_used_step < ?`,
+		step, adminUserID, step,
+	)
+	if err != nil {
+		return false, fmt.Errorf("admin-mfa: use step: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("admin-mfa: use step: rows affected: %w", err)
+	}
+	return n > 0, nil
 }
 
 // ResetFailedAttempts clears the failure counter and any lockout —

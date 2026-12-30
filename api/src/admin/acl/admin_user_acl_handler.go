@@ -82,6 +82,13 @@ func CustomAdminUserAclCreate(reqCtx request.RequestContext) {
 		response.ErrorResponse(w, http.StatusInternalServerError, "failed to check existing acl entry")
 		return
 	}
+	var before []string
+	if len(existing) > 0 {
+		before = activeRoles(existing[0].Roles, existing[0].IsActive)
+	}
+	if isActive && !callerMayGrant(reqCtx, w, before, rolesSlice) {
+		return
+	}
 	if len(existing) > 0 {
 		if err := persistentRepo.UpdateRoles(existing[0].ID, rolesSlice, isActive); err != nil {
 			response.ErrorResponse(w, http.StatusInternalServerError, "failed to update acl entry")
@@ -219,6 +226,10 @@ func CustomAdminUserAclUpdate(reqCtx request.RequestContext) {
 			return
 		}
 		roles = parsed
+	}
+
+	if isActive && !callerMayGrant(reqCtx, w, activeRoles(existing.Roles, existing.IsActive), roles) {
+		return
 	}
 
 	if err := persistentRepo.UpdateRoles(id, roles, isActive); err != nil {

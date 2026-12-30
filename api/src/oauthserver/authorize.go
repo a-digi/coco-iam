@@ -158,6 +158,11 @@ type AuthorizeHandler struct {
 	Codes                    CodeStore
 	Consents                 ConsentStore
 	Auth                     UserAuthenticator
+	// UserMayUseApplication reports whether the signed-in user is
+	// assigned to the application. The session cookie is valid for
+	// the whole organisation, so without this check a user of one
+	// application gets tokens for every other one. Required.
+	UserMayUseApplication func(ctx context.Context, appID, userID string) (bool, error)
 	// LoginRedirectURL builds the URL to send unauthenticated
 	// users to. Caller provides this so the library doesn't
 	// know about coco-iam routes.
@@ -212,7 +217,8 @@ type ConsentRenderParams struct {
 // ServeHTTP runs the full authorize pipeline.
 func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h == nil || h.Clients == nil || h.Codes == nil ||
-		h.Consents == nil || h.Auth == nil || h.ApplicationIDFromRequest == nil {
+		h.Consents == nil || h.Auth == nil || h.ApplicationIDFromRequest == nil ||
+		h.UserMayUseApplication == nil {
 		writeJSONError(w, entity.ErrCodeServerError, "authorize handler not configured", http.StatusInternalServerError)
 		return
 	}
@@ -256,6 +262,19 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if sessionOrgID != "" && orgID != "" && sessionOrgID != orgID {
 		h.surfaceError(w, r, &req,
 			entity.NewOAuthError(entity.ErrCodeAccessDenied, "session belongs to a different organisation", http.StatusForbidden))
+		return
+	}
+
+	// Same rule as the login page: only users assigned to this
+	// application get a code.
+	allowed, err := h.UserMayUseApplication(ctx, appID, userID)
+	if err != nil {
+		writeJSONError(w, entity.ErrCodeServerError, "could not check the application access", http.StatusInternalServerError)
+		return
+	}
+	if !allowed {
+		h.surfaceError(w, r, &req,
+			entity.NewOAuthError(entity.ErrCodeAccessDenied, "user is not assigned to this application", http.StatusForbidden))
 		return
 	}
 

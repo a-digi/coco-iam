@@ -1,11 +1,15 @@
 package renew
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/a-digi/coco-iam/config"
+	user_acl_repo "github.com/a-digi/coco-iam/src/admin/acl/repository"
 	"github.com/a-digi/coco-iam/src/auth/oauth"
 	oauth_lib "github.com/a-digi/coco-oauth/oauth"
 	"github.com/a-digi/coco-server/server/request"
@@ -63,7 +67,7 @@ func (h *TokenRenewHandler) ServeHTTP(reqCtx request.RequestContext) {
 
 	sub, scopes, expiry, err := validator.Validate(req.RefreshToken)
 	if err != nil || sub == "" {
-		response.ErrorResponse(w, http.StatusUnauthorized, "invalid refresh token: "+err.Error())
+		response.ErrorResponse(w, http.StatusUnauthorized, "invalid refresh token")
 		return
 	}
 
@@ -72,11 +76,64 @@ func (h *TokenRenewHandler) ServeHTTP(reqCtx request.RequestContext) {
 		return
 	}
 
-	tokenResp, err := oauth.IssueToken(cfg, sub, scopes)
+	manager := reqCtx.GetDI().GetDatabaseManager()
+	if manager == nil || manager.Connector == nil || manager.Connector.DB == nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "database manager not available")
+		return
+	}
+	allowed, err := mayRenew(manager.Connector.DB, sub, scopes, expiry.Add(-oauth.ProvideTimeToLive()))
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to read account state")
+		return
+	}
+	if !allowed {
+		response.ErrorResponse(w, http.StatusUnauthorized, "please sign in again")
+		return
+	}
+	// Read again, so that a role taken away ends with the next renewal.
+	current, err := user_acl_repo.NewUserAclRepository(manager).FindUserScopes(sub)
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to get user scopes")
+		return
+	}
+	if len(current) == 0 {
+		response.ErrorResponse(w, http.StatusUnauthorized, "please sign in again")
+		return
+	}
+
+	tokenResp, err := oauth.IssueToken(cfg, sub, current)
 	if err != nil {
 		response.ErrorResponse(w, http.StatusInternalServerError, "token signing failed")
 		return
 	}
 
 	response.SuccessResponse(w, http.StatusOK, tokenResp)
+}
+
+// mayRenew says no for a token of an unfinished sign-in ("system:..."), for
+// an admin who is deleted, inactive or must change the password, and for a
+// token from before the last password change.
+func mayRenew(db *sql.DB, userID string, scopes []string, issuedAt time.Time) (bool, error) {
+	for _, scope := range scopes {
+		if strings.HasPrefix(scope, "system:") {
+			return false, nil
+		}
+	}
+	var isActive, mustChange bool
+	var passwordChangedAt sql.NullTime
+	err := db.QueryRow(
+		`SELECT u.is_active, u.must_change_password, p.changed_at
+		 FROM admin_users u LEFT JOIN admin_auth_password p ON p.user_id = u.id
+		 WHERE u.id = ?`, userID,
+	).Scan(&isActive, &mustChange, &passwordChangedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !isActive || mustChange {
+		return false, nil
+	}
+	return !passwordChangedAt.Valid || !issuedAt.Before(passwordChangedAt.Time.Truncate(time.Second)), nil
 }

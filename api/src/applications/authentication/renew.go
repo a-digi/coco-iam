@@ -1,6 +1,7 @@
 package authentication
 
 import (
+	"context"
 	"crypto/rsa"
 	"database/sql"
 	"encoding/json"
@@ -29,7 +30,11 @@ import (
 //
 // The admin /oauth/renew endpoint is untouched; it still uses the
 // shared HS256 secret and is admin-only.
-type AppRenewHandler struct{}
+type AppRenewHandler struct {
+	// UseOnce records the token and reports whether this was its
+	// first use. Required.
+	UseOnce func(ctx context.Context, applicationID, userID, token string, expiresAt time.Time) (bool, error)
+}
 
 type renewBody struct {
 	RefreshToken string `json:"refresh_token"`
@@ -134,7 +139,28 @@ func (h *AppRenewHandler) ServeHTTP(reqCtx request.RequestContext) {
 		return loadResourceIDsFromDB(mainConnDB, orgDBForRenew, appID, userID)
 	}
 
-	fresh, err := renewAppToken(body.RefreshToken, appID, cfg, loadKey, mint, loadResources, time.Now())
+	allowRenewal := func(appID, userID, token string, expiresAt time.Time) error {
+		if orgDBForRenew == nil || h.UseOnce == nil {
+			return errors.New("renewal is not configured")
+		}
+		allowed, err := svc.Store.UserMayUseApplication(r.Context(), orgDBForRenew, appID, userID)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return &RenewError{Status: http.StatusUnauthorized, Message: "invalid refresh token"}
+		}
+		first, err := h.UseOnce(r.Context(), appID, userID, token, expiresAt)
+		if err != nil {
+			return err
+		}
+		if !first {
+			return &RenewError{Status: http.StatusUnauthorized, Message: "invalid refresh token"}
+		}
+		return nil
+	}
+
+	fresh, err := renewAppToken(body.RefreshToken, appID, cfg, loadKey, mint, loadResources, allowRenewal, time.Now())
 	if err != nil {
 		var rerr *RenewError
 		if errors.As(err, &rerr) {

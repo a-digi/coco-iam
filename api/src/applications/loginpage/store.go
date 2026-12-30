@@ -1,6 +1,7 @@
 package loginpage
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -205,6 +206,28 @@ func (s *Store) FindUserForLogin(orgDB *sql.DB, appID, identifier string) (strin
 		return "", fmt.Errorf("loginpage: find user for login: %w", err)
 	}
 	return id, nil
+}
+
+// UserMayUseApplication reports whether the user is active and on the
+// application user ACL. Same rule as FindUserForLogin, for a user who
+// already has a session.
+func (s *Store) UserMayUseApplication(ctx context.Context, orgDB *sql.DB, appID, userID string) (bool, error) {
+	var allowed bool
+	err := orgDB.QueryRowContext(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM users u
+		   JOIN application_user_acl acl ON acl.user_id = u.id
+		   WHERE acl.application_id = ?
+		     AND acl.is_active = 1
+		     AND u.is_active = 1
+		     AND u.id = ?
+		 )`,
+		appID, userID,
+	).Scan(&allowed)
+	if err != nil {
+		return false, fmt.Errorf("loginpage: check application access: %w", err)
+	}
+	return allowed, nil
 }
 
 // FindOAuthClientForDispatch returns the application-scoped OAuth

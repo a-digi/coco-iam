@@ -108,7 +108,7 @@ func TestSmoke_CreateReturnsOneTimeSecretAndMasksOnList(t *testing.T) {
 	rec := serveReq(t, di, http.MethodPost,
 		"/api/v1/applications/{id:app-1}/oauth-clients",
 		createBody, &CreateHandler{})
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("create: got %d body=%s", rec.Code, rec.Body.String())
 	}
 	var created createResponse
@@ -155,7 +155,7 @@ func TestSmoke_CreatePublicClient(t *testing.T) {
 			"require_consent": true,
 		},
 		&CreateHandler{})
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("public create: got %d body=%s", rec.Code, rec.Body.String())
 	}
 	var created createResponse
@@ -210,7 +210,7 @@ func TestSmoke_CreateDuplicateReturns409(t *testing.T) {
 	}
 	rec := serveReq(t, di, http.MethodPost,
 		"/api/v1/applications/{id:app-1}/oauth-clients", body, &CreateHandler{})
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("first create: %d", rec.Code)
 	}
 	rec = serveReq(t, di, http.MethodPost,

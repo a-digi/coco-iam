@@ -3,7 +3,9 @@ package users
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
+	"github.com/a-digi/coco-iam/src/admin/acl"
 	user_entity "github.com/a-digi/coco-iam/src/admin/users/entity"
 	user_query_repository "github.com/a-digi/coco-iam/src/admin/users/repository/query"
 	"github.com/a-digi/coco-iam/src/admin/users/validator"
@@ -57,6 +59,15 @@ func CustomUpdateUserHandler(reqCtx request.RequestContext) {
 	}
 
 	defer r.Body.Close()
+
+	// The fields are applied without looking at upper and lower case, so
+	// "Is_Super_Admin" would pass the checks below and still be written.
+	for field := range payload {
+		if strings.Trim(field, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+			response.ErrorResponse(w, http.StatusBadRequest, "unknown field: "+field)
+			return
+		}
+	}
 
 	if payload["is_super_admin"] == true {
 		if !validator.VerifySuperAdminPrivilege(reqCtx) {
@@ -117,6 +128,9 @@ func CustomUpdateUserHandler(reqCtx request.RequestContext) {
 	}
 
 	existingUser := users[0]
+	if !acl.CallerMayChange(reqCtx, w, existingUser.ID, existingUser.IsSuperAdmin) {
+		return
+	}
 
 	// Guard: prevent self-activation/deactivation
 	if _, hasActive := payload["is_active"]; hasActive {

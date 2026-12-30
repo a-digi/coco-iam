@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"time"
 	"net/url"
 	"os"
 
@@ -268,6 +269,15 @@ func buildOAuthLoginHandlers(ctx serverdi.Context) (routing.HandlerInterface, ro
 		Tokens:      tokens,
 		Dispatcher:  oauth_login.FragmentDispatcher{},
 		RedirectURI: publicBase,
+		AppAllowsRegistration: func(appID string) (bool, error) {
+			orgDB, _, err := orgrouter.OrgDBForApp(usersReg, appID)
+			if err != nil {
+				return false, err
+			}
+			var allowed bool
+			err = orgDB.QueryRow(`SELECT allow_registration FROM applications WHERE id = ?`, appID).Scan(&allowed)
+			return allowed, err
+		},
 	}
 	return authorize, callback
 }
@@ -296,9 +306,7 @@ var osGetenv = os.Getenv
 
 // oauthServerEndpoints bundles the live OAuth provider handlers
 // that get registered into the slug-routed YAML. Built once in
-// Init from the DI bag + config.json. Per-request state in the
-// TokenHandler (lastMintedRefreshID) means we wrap it in a
-// per-request cloning helper that the routing framework calls.
+// Init from the DI bag + config.json.
 type oauthServerEndpoints struct {
 	authorize  *oauthserver.AuthorizeHandler
 	tokenProto *oauthserver.TokenHandler
@@ -308,6 +316,7 @@ type oauthServerEndpoints struct {
 	discovery  *oauthserver.DiscoveryHandler
 	codes      oauthserver.CodeStore
 	clients    oauthserver.ClientRegistry
+	useOnce    func(ctx context.Context, applicationID, userID, token string, expiresAt time.Time) (bool, error)
 }
 
 // buildOAuthServerEndpoints constructs the handler set the
@@ -428,12 +437,20 @@ func buildOAuthServerEndpoints(ctx serverdi.Context) *oauthServerEndpoints {
 	}
 
 	sessionStore, _ := oauthserverwiring.NewSessionStore(authCfg.HS256Secret)
-	auth := &oauthserverwiring.SessionAuthenticator{Store: sessionStore}
+	auth := &oauthserverwiring.SessionAuthenticator{Store: sessionStore, SignedOutSince: refresh.SignedOutSince}
 
 	routing := oauthserverwiring.NewSlugRouting(loginSvc, publicBase, "")
 	appResolver := routing.ApplicationIDFromRequest
 	issuerFn := routing.IssuerFromRequest
 	loginRedirect := routing.LoginRedirectURL
+
+	userMayUseApplication := func(ctx context.Context, appID, userID string) (bool, error) {
+		orgDB, err := appOrgResolver(appID)
+		if err != nil {
+			return false, err
+		}
+		return loginSvc.Store.UserMayUseApplication(ctx, orgDB, appID, userID)
+	}
 
 	authorize := &oauthserver.AuthorizeHandler{
 		ApplicationIDFromRequest: appResolver,
@@ -442,6 +459,7 @@ func buildOAuthServerEndpoints(ctx serverdi.Context) *oauthServerEndpoints {
 		Consents:                 consents,
 		Auth:                     auth,
 		LoginRedirectURL:         loginRedirect,
+		UserMayUseApplication:    userMayUseApplication,
 		ScopeEnricher: func(_ context.Context, appID, userID string, granted []string) []string {
 			orgDB, err := appOrgResolver(appID)
 			if err != nil {
@@ -471,6 +489,16 @@ func buildOAuthServerEndpoints(ctx serverdi.Context) *oauthServerEndpoints {
 		Refresh:                  refresh,
 		Claims:                   claimsReader,
 		Signer:                   signer,
+		UserMayUseApplication:    userMayUseApplication,
+		LoadUserRoles: func(_ context.Context, appID, userID string) ([]string, error) {
+			orgDB, err := appOrgResolver(appID)
+			if err != nil {
+				return nil, err
+			}
+			// The login page gives "user:me" to every user, so it is
+			// never lost.
+			return append([]string{"user:me"}, app_authn.LoadAllUserScopes(orgDB, appID, userID)...), nil
+		},
 	}
 	userinfo := &oauthserver.UserinfoHandler{
 		ApplicationIDFromRequest: appResolver,
@@ -502,6 +530,7 @@ func buildOAuthServerEndpoints(ctx serverdi.Context) *oauthServerEndpoints {
 		discovery:  discovery,
 		codes:      codes,
 		clients:    clients,
+		useOnce:    refresh.UseOnce,
 	}
 }
 
@@ -518,9 +547,8 @@ func (s oauthShim) ServeHTTP(reqCtx request.RequestContext) {
 	s.fn(reqCtx.GetWriter(), reqCtx.GetRequest())
 }
 
-// tokenShim ensures every /token request gets a fresh
-// TokenHandler instance — the library's lastMintedRefreshID
-// field is per-request state.
+// tokenShim answers /token requests also when the OAuth server is not
+// configured.
 type tokenShim struct {
 	proto *oauthserver.TokenHandler
 }
@@ -530,8 +558,7 @@ func (s tokenShim) ServeHTTP(reqCtx request.RequestContext) {
 		http.Error(reqCtx.GetWriter(), `{"error":"server_error","error_description":"oauth server not configured"}`, http.StatusInternalServerError)
 		return
 	}
-	clone := *s.proto
-	clone.ServeHTTP(reqCtx.GetWriter(), reqCtx.GetRequest())
+	s.proto.ServeHTTP(reqCtx.GetWriter(), reqCtx.GetRequest())
 }
 
 // buildConsentHandlers wires the user-facing connected-apps
@@ -1013,7 +1040,13 @@ func Init(ctx serverdi.Context) {
 			return h
 		}(),
 		"AppLoginMethodsHandler": &app_authn.AppLoginMethodsHandler{},
-		"AppRenewHandler":        &app_authn.AppRenewHandler{},
+		"AppRenewHandler": func() *app_authn.AppRenewHandler {
+			h := &app_authn.AppRenewHandler{}
+			if oauthSrv != nil {
+				h.UseOnce = oauthSrv.useOnce
+			}
+			return h
+		}(),
 		// Slug-routed machine-auth API (/a/{org}/{ws}/{app}/...) — see
 		// plan/application-api-credentials/plan.md.
 		"AppApiGetPublicKeysHandler": &apicred_public.GetPublicKeysHandler{},
@@ -1181,6 +1214,10 @@ func Init(ctx serverdi.Context) {
 	if err != nil {
 		panic(err)
 	}
+	ipGuardCfg.RateLimit.SensitivePaths = append(ipGuardCfg.RateLimit.SensitivePaths, strictLimitPaths...)
+	if len(ipGuardCfg.TrustProxyIPHeaders) == 0 {
+		ctx.GetLogger().Warning("security: trust_proxy_ip_headers in config.json is empty. Behind a proxy all users have the same address and are banned together.")
+	}
 	bag, ok := ctx.(*di.ContextBag)
 	if !ok {
 		panic("routes.Init: DI context has unexpected type")
@@ -1245,6 +1282,27 @@ func Init(ctx serverdi.Context) {
 			HandlerMap:  handlerMap,
 		},
 	)
+}
+
+// strictLimitPaths are the addresses where somebody can guess a password, a
+// code or a token. The defaults of ipguard have no "/api/v1" and match
+// nothing. Not in the list are the two renew addresses, because the servers of
+// the applications call them for all their users from one address, and
+// register/check, because the page calls it while somebody types.
+var strictLimitPaths = []string{
+	"/api/v1/admin/oauth/authenticate",
+	"/api/v1/admin/oauth/verify-mfa",
+	"/api/v1/applications/authenticate",
+	"/api/v1/recovery/request",
+	"/api/v1/recovery/verify",
+	"/api/v1/recovery/reset",
+	"/api/v1/activation/verify",
+	"/api/v1/activation/activate",
+	"/api/v1/activation/a/verify",
+	"/api/v1/activation/a/activate",
+	"/api/v1/public/applications/recover/request",
+	"/api/v1/public/applications/recover/reset",
+	"/a/{orgSlug}/{wsSlug}/{appSlug}/register",
 }
 
 // mediaFileServer returns the HandlerInterface that powers the

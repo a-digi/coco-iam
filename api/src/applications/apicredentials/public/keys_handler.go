@@ -94,7 +94,8 @@ type privateKeyEntry struct {
 }
 
 // serveKeys shares the auth + resolution flow between the public and
-// private handlers. `wantPrivate` is the only behavioural switch.
+// private handlers. `wantPrivate` also
+// needs its own purpose.
 func serveKeys(reqCtx request.RequestContext, wantPrivate bool) {
 	w := reqCtx.GetWriter()
 	r := reqCtx.GetRequest()
@@ -129,11 +130,15 @@ func serveKeys(reqCtx request.RequestContext, wantPrivate bool) {
 		response.ErrorResponse(w, http.StatusUnauthorized, genericUnauthorized)
 		return
 	}
+	needed := purpose.SecurityKeyRead
+	if wantPrivate {
+		needed = purpose.PrivateSecurityKeyRead
+	}
 	repo := repository.New(credDB.Connector.DB)
 	cred, err := authn.AuthenticateBasicAuth(
 		authn.HeaderFromRequest(r),
 		info.ID,
-		purpose.SecurityKeyRead,
+		needed,
 		time.Now(),
 		repo,
 	)

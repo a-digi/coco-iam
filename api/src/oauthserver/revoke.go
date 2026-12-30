@@ -1,6 +1,7 @@
 package oauthserver
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/a-digi/coco-iam/src/oauthserver/entity"
@@ -68,10 +69,40 @@ func (h *RevokeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// token_type_hint is purely advisory; we attempt refresh
 	// revocation in any case — RFC 7009 §2.1.
-	_ = h.Refresh.Revoke(r.Context(), token)
+	if err := h.revokeRefresh(r, client, token); err != nil {
+		var oe *entity.OAuthError
+		if errors.As(err, &oe) {
+			writeJSONError(w, oe.Code, oe.Description, oe.Status)
+			return
+		}
+		writeJSONError(w, entity.ErrCodeServerError, "could not revoke the token", http.StatusInternalServerError)
+		return
+	}
 	// Access tokens are stateless JWTs in our model; we can't
 	// revoke them server-side. The spec allows the server to
 	// silently ignore unsupported token types.
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
+}
+
+// revokeRefresh ends the refresh token if it belongs to the client
+// (RFC 7009 §2.1). An unknown token is no error. A token that was
+// already replaced ends its successors, because the client wants the
+// session to be over.
+func (h *RevokeHandler) revokeRefresh(r *http.Request, client *entity.Client, token string) error {
+	rec, err := h.Refresh.FindUnconsumed(r.Context(), token)
+	if errors.Is(err, entity.ErrRefreshNotFound) {
+		return nil
+	}
+	replaced := errors.Is(err, entity.ErrReplayDetected)
+	if err != nil && !replaced {
+		return err
+	}
+	if rec.ClientRowID != client.ID {
+		return entity.NewOAuthError(entity.ErrCodeInvalidGrant, "token does not belong to this client", http.StatusBadRequest)
+	}
+	if replaced {
+		return h.Refresh.RevokeFamily(r.Context(), rec.ID)
+	}
+	return h.Refresh.Revoke(r.Context(), token)
 }

@@ -32,14 +32,6 @@ CREATE TABLE admin_auth_password (
 );
 `
 
-const schemaAdminNotifyPrefs = `
-CREATE TABLE admin_password_notify_prefs (
-	user_id     TEXT NOT NULL PRIMARY KEY,
-	notify_days TEXT NOT NULL DEFAULT '[]',
-	updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-`
-
 const schemaAdminNotifyLog = `
 CREATE TABLE admin_password_notify_log (
 	id                   TEXT NOT NULL PRIMARY KEY,
@@ -71,7 +63,6 @@ func freshDetectorDB(t *testing.T) *sql.DB {
 	for _, ddl := range []string{
 		schemaAdminUsers,
 		schemaAdminAuthPassword,
-		schemaAdminNotifyPrefs,
 		schemaAdminNotifyLog,
 		schemaAdminRuleSets,
 	} {
@@ -82,10 +73,11 @@ func freshDetectorDB(t *testing.T) *sql.DB {
 	return db
 }
 
-func setExpiryDays(t *testing.T, db *sql.DB, days int) {
+func setPasswordRules(t *testing.T, db *sql.DB, expiryDays int, notifyDays []int) {
 	t.Helper()
 	rs := userrules.Defaults()
-	rs.Password.ExpiryDays = days
+	rs.Password.ExpiryDays = expiryDays
+	rs.Password.NotifyDays = notifyDays
 	raw, _ := json.Marshal(rs)
 	_, err := db.Exec(
 		`INSERT INTO admin_user_rule_sets (id, rules_json)
@@ -94,7 +86,7 @@ func setExpiryDays(t *testing.T, db *sql.DB, days int) {
 		string(raw),
 	)
 	if err != nil {
-		t.Fatalf("setExpiryDays: %v", err)
+		t.Fatalf("setPasswordRules: %v", err)
 	}
 }
 
@@ -128,20 +120,6 @@ func insertChangedAt(t *testing.T, db *sql.DB, userID string, changedAt time.Tim
 		t.Fatalf("re-read changed_at: %v", err)
 	}
 	return scanned
-}
-
-func setNotifyDays(t *testing.T, db *sql.DB, userID string, days []int) {
-	t.Helper()
-	raw, _ := json.Marshal(days)
-	_, err := db.Exec(
-		`INSERT INTO admin_password_notify_prefs (user_id, notify_days)
-		 VALUES (?, ?)
-		 ON CONFLICT(user_id) DO UPDATE SET notify_days = excluded.notify_days`,
-		userID, string(raw),
-	)
-	if err != nil {
-		t.Fatalf("setNotifyDays: %v", err)
-	}
 }
 
 func insertNotifyLog(t *testing.T, db *sql.DB, userID, changedAt string, daysBefore int) {
@@ -185,10 +163,9 @@ func (noopLogger) Close()                                     {}
 
 func TestAdminDetector_TTLDisabled_NothingPublished(t *testing.T) {
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 0)
+	setPasswordRules(t, db, 0, []int{7})
 	insertUser(t, db, "u1", "u1@example.com", "user1")
 	insertChangedAt(t, db, "u1", time.Now().UTC().Add(-25*24*time.Hour))
-	setNotifyDays(t, db, "u1", []int{7})
 
 	rec := &publishRecorder{}
 	d := newTestDetector(db, rec)
@@ -199,19 +176,18 @@ func TestAdminDetector_TTLDisabled_NothingPublished(t *testing.T) {
 	}
 }
 
-func TestAdminDetector_NoPrefs_NothingPublished(t *testing.T) {
+func TestAdminDetector_NoNotifyDays_NothingPublished(t *testing.T) {
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 30)
+	setPasswordRules(t, db, 30, nil)
 	insertUser(t, db, "u2", "u2@example.com", "user2")
 	insertChangedAt(t, db, "u2", time.Now().UTC().Add(-25*24*time.Hour))
-	// No notify_days prefs inserted
 
 	rec := &publishRecorder{}
 	d := newTestDetector(db, rec)
 	d.scan(t.Context())
 
 	if len(rec.calls) != 0 {
-		t.Errorf("expected 0 publishes (no prefs), got %d", len(rec.calls))
+		t.Errorf("expected 0 publishes (no notify days), got %d", len(rec.calls))
 	}
 }
 
@@ -220,10 +196,9 @@ func TestAdminDetector_WindowNotReached_NothingPublished(t *testing.T) {
 	// expiry = now + 80 days; notify window starts at expiry-7 = now + 73 days
 	// now is before that window
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 90)
+	setPasswordRules(t, db, 90, []int{7})
 	insertUser(t, db, "u3", "u3@example.com", "user3")
 	insertChangedAt(t, db, "u3", time.Now().UTC().Add(-10*24*time.Hour))
-	setNotifyDays(t, db, "u3", []int{7})
 
 	rec := &publishRecorder{}
 	d := newTestDetector(db, rec)
@@ -238,10 +213,9 @@ func TestAdminDetector_WindowReached_Published(t *testing.T) {
 	// ExpiryDays=30, changed 24 days ago, notify_days=[7]
 	// expiry = now + 6 days; 7-day window already passed (expiry-7 = now-1 day)
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 30)
+	setPasswordRules(t, db, 30, []int{7})
 	insertUser(t, db, "u4", "u4@example.com", "user4")
 	insertChangedAt(t, db, "u4", time.Now().UTC().Add(-24*24*time.Hour))
-	setNotifyDays(t, db, "u4", []int{7})
 
 	rec := &publishRecorder{}
 	d := newTestDetector(db, rec)
@@ -254,10 +228,9 @@ func TestAdminDetector_WindowReached_Published(t *testing.T) {
 
 func TestAdminDetector_AlreadySent_NotPublishedAgain(t *testing.T) {
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 30)
+	setPasswordRules(t, db, 30, []int{7})
 	insertUser(t, db, "u5", "u5@example.com", "user5")
 	changedAt := insertChangedAt(t, db, "u5", time.Now().UTC().Add(-24*24*time.Hour))
-	setNotifyDays(t, db, "u5", []int{7})
 	// Pre-seed the log to simulate already-sent
 	insertNotifyLog(t, db, "u5", changedAt, 7)
 
@@ -273,14 +246,13 @@ func TestAdminDetector_AlreadySent_NotPublishedAgain(t *testing.T) {
 func TestAdminDetector_PasswordChanged_ResetsLog(t *testing.T) {
 	// Different changedAt string = different fingerprint = published again
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 30)
+	setPasswordRules(t, db, 30, []int{7})
 	insertUser(t, db, "u6", "u6@example.com", "user6")
 	oldChangedAt := "2020-01-01 00:00:00"
 	insertNotifyLog(t, db, "u6", oldChangedAt, 7)
 
 	// Now set a NEW changed_at (recently changed, within expiry window)
 	insertChangedAt(t, db, "u6", time.Now().UTC().Add(-24*24*time.Hour))
-	setNotifyDays(t, db, "u6", []int{7})
 
 	rec := &publishRecorder{}
 	d := newTestDetector(db, rec)
@@ -292,15 +264,14 @@ func TestAdminDetector_PasswordChanged_ResetsLog(t *testing.T) {
 }
 
 func TestAdminDetector_MultipleNotifyDays_EachFires(t *testing.T) {
-	// prefs=[1,7], ExpiryDays=30, changed 29.5 days ago
+	// notify_days=[1,7], ExpiryDays=30, changed 29.5 days ago
 	// expiry = now + 0.5 days
 	// 7-day window: expiry-7 = now-6.5 days -> passed
 	// 1-day window: expiry-1 = now-0.5 days -> passed
 	db := freshDetectorDB(t)
-	setExpiryDays(t, db, 30)
+	setPasswordRules(t, db, 30, []int{1, 7})
 	insertUser(t, db, "u7", "u7@example.com", "user7")
 	insertChangedAt(t, db, "u7", time.Now().UTC().Add(-29*24*time.Hour-12*time.Hour))
-	setNotifyDays(t, db, "u7", []int{1, 7})
 
 	rec := &publishRecorder{}
 	d := newTestDetector(db, rec)

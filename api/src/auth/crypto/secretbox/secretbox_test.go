@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -144,4 +145,47 @@ func flipChar(c byte) string {
 		return "B"
 	}
 	return "A"
+}
+
+func TestUseKeyFile(t *testing.T) {
+	t.Setenv(EnvVarMasterKey, "")
+	t.Cleanup(resetForTest)
+	resetForTest()
+	old, err := Encrypt("from an older version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "db", "master.key")
+	use := func() error { resetForTest(); return UseKeyFile(path) }
+	if err := use(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("want a file only for the owner, got %v %v", info, err)
+	}
+	fresh, err := Encrypt("new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decryptWith(devKey(), fresh); !errors.Is(err, ErrDecrypt) {
+		t.Errorf("the key of the source code must not open new values: %v", err)
+	}
+	if err := use(); err != nil { // like a restart
+		t.Fatal(err)
+	}
+	for sealed, want := range map[string]string{fresh: "new", old: "from an older version"} {
+		if got, err := Decrypt(sealed); err != nil || got != want {
+			t.Errorf("want %q, got %q %v", want, got, err)
+		}
+	}
+	if err := os.WriteFile(path, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := use(); err == nil {
+		t.Error("a damaged key file must stop the start")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "damaged" {
+		t.Error("a damaged key file must not be replaced")
+	}
 }

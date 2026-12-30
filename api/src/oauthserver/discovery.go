@@ -37,7 +37,9 @@ func BuildDiscovery(issuer, basePath string, scopesSupported []string) Discovery
 	base := strings.TrimRight(issuer, "/")
 	bp := strings.TrimRight(basePath, "/")
 	return DiscoveryMetadata{
-		Issuer:                base,
+		// The same value as "iss" in the tokens, as OpenID Connect
+		// Discovery §4.3 demands.
+		Issuer:                base + bp,
 		AuthorizationEndpoint: base + bp + "/oauth/authorize",
 		TokenEndpoint:         base + bp + "/oauth/token",
 		UserinfoEndpoint:      base + bp + "/oauth/userinfo",

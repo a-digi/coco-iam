@@ -28,7 +28,7 @@ func revokeForm(extra map[string]string) *http.Request {
 }
 
 func TestRevoke_HappyPathReturns200(t *testing.T) {
-	rt := &fakeRefresh{}
+	rt := &fakeRefresh{findRec: &entity.RefreshToken{ID: "id-1", ClientRowID: "client-row-1"}}
 	h := &RevokeHandler{
 		ApplicationIDFromRequest: func(_ *http.Request) (string, string, error) {
 			return "app-1", "org-1", nil
@@ -49,7 +49,7 @@ func TestRevoke_HappyPathReturns200(t *testing.T) {
 func TestRevoke_UnknownTokenStillReturns200(t *testing.T) {
 	// RFC 7009: server returns 200 even for unknown tokens —
 	// no enumeration via timing/status differences.
-	rt := &fakeRefresh{}
+	rt := &fakeRefresh{findErr: entity.ErrRefreshNotFound}
 	h := &RevokeHandler{
 		ApplicationIDFromRequest: func(_ *http.Request) (string, string, error) {
 			return "app-1", "org-1", nil
@@ -106,5 +106,34 @@ func TestRevoke_RejectsGet(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/oauth/revoke", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("want 405, got %d", rec.Code)
+	}
+}
+
+func TestRevoke_OnlyTheOwnClientEndsAToken(t *testing.T) {
+	for name, tc := range map[string]struct {
+		client                 string
+		findErr                error
+		wantCode               int
+		wantRevoke, wantFamily int
+	}{
+		"other client":                 {"OTHER-CLIENT", nil, http.StatusBadRequest, 0, 0},
+		"other client, replaced token": {"OTHER-CLIENT", entity.ErrReplayDetected, http.StatusBadRequest, 0, 0},
+		"own client, replaced token":   {"client-row-1", entity.ErrReplayDetected, http.StatusOK, 0, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := &fakeRefresh{findErr: tc.findErr, findRec: &entity.RefreshToken{ID: "id-1", ClientRowID: tc.client}}
+			h := &RevokeHandler{
+				ApplicationIDFromRequest: func(_ *http.Request) (string, string, error) {
+					return "app-1", "org-1", nil
+				},
+				Clients: &fakeRegistry2{client: sampleClient()},
+				Refresh: rt,
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, revokeForm(nil))
+			if rec.Code != tc.wantCode || rt.revokeCalls != tc.wantRevoke || rt.revokeFamilyCalls != tc.wantFamily {
+				t.Errorf("got %d, %d revoked, %d families", rec.Code, rt.revokeCalls, rt.revokeFamilyCalls)
+			}
+		})
 	}
 }

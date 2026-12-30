@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	loginlog_query "github.com/a-digi/coco-iam/src/applications/loginlog/repository/query"
 	"github.com/a-digi/coco-iam/src/applications/loginpage"
 	oauthsession "github.com/a-digi/coco-iam/src/applications/oauthserverwiring"
+	"github.com/a-digi/coco-iam/src/auth/crypto/bcrypt"
 	auth_db "github.com/a-digi/coco-iam/src/auth/database"
 	auth_query "github.com/a-digi/coco-iam/src/auth/database/repository/query"
 	"github.com/a-digi/coco-iam/src/auth/oauth"
@@ -43,55 +45,17 @@ import (
 	"github.com/a-digi/coco-server/server/response"
 )
 
-// loadUserAclRoles returns the caller's direct-ACL role set for the
-// given application. Group-ACL inheritance is not expanded into the
-// JWT today — the existing admin authorisation code treats them as
-// separate paths and keeping that split makes the token smaller.
-// Returns an empty slice on any error; login itself is not blocked
-// by an ACL lookup failure.
-func loadUserAclRoles(db *sql.DB, appID, userID string) []string {
-	var raw []byte
-	err := db.QueryRow(
-		`SELECT roles FROM application_user_acl
-		 WHERE application_id = ? AND user_id = ? AND is_active = TRUE
-		 LIMIT 1`,
-		appID, userID,
-	).Scan(&raw)
-	if err != nil || len(raw) == 0 {
-		return nil
-	}
-	var roles []string
-	if err := json.Unmarshal(raw, &roles); err != nil {
-		return nil
-	}
-	return roles
-}
-
-// loadUserAclResourceIDs returns the per-scope resource-id allow-lists
-// that apply to this user. Both ACL roles and the application_scopes
-// catalog now live in the per-org DB.
-func loadUserAclResourceIDs(mainDB *sql.DB, orgDB *sql.DB, appID, userID string) map[string][]string {
-	roles := loadUserAclRoles(orgDB, appID, userID)
-	if len(roles) == 0 {
-		return nil
-	}
-	placeholders := "?"
-	for i := 1; i < len(roles); i++ {
-		placeholders += ",?"
-	}
-	args := make([]interface{}, 0, len(roles)+1)
-	args = append(args, appID)
-	for _, r := range roles {
-		args = append(args, r)
-	}
+// loadScopeResourceIDs returns the per-scope resource-id allow-lists for the
+// scopes of the token. An unreadable list is an error, because a token
+// without the list would allow every id.
+func loadScopeResourceIDs(orgDB *sql.DB, appID string, scopes []string) (map[string][]string, error) {
 	rows, err := orgDB.Query(
 		`SELECT scope_id, resource_ids FROM application_scopes
-		 WHERE application_id = ? AND is_active = TRUE
-		   AND scope_id IN (`+placeholders+`)`,
-		args...,
+		 WHERE application_id = ? AND is_active = TRUE`,
+		appID,
 	)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	out := map[string][]string{}
@@ -99,24 +63,23 @@ func loadUserAclResourceIDs(mainDB *sql.DB, orgDB *sql.DB, appID, userID string)
 		var scope string
 		var raw []byte
 		if err := rows.Scan(&scope, &raw); err != nil {
-			continue
+			return nil, err
 		}
-		if len(raw) == 0 {
+		if len(raw) == 0 || !slices.Contains(scopes, scope) {
 			continue
 		}
 		var ids []string
 		if err := json.Unmarshal(raw, &ids); err != nil {
-			continue
+			return nil, fmt.Errorf("scope %s: %w", scope, err)
 		}
-		if len(ids) == 0 {
-			continue
+		if len(ids) > 0 {
+			out[scope] = ids
 		}
-		out[scope] = ids
 	}
-	if len(out) == 0 {
-		return nil
+	if err := rows.Err(); err != nil || len(out) == 0 {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 type AppLoginHandler struct {
@@ -227,6 +190,7 @@ func (h *AppLoginHandler) ServeHTTP(reqCtx request.RequestContext) {
 
 	userID, err := svc.Store.FindUserForLogin(orgDB, info.ID, creds.Username)
 	if err != nil {
+		bcrypt.VerifyForUnknownUser(creds.Password)
 		recordLoginAttempt(reqCtx, info.ID, "", creds.Username, false, "invalid_credentials")
 		response.ErrorResponse(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -351,7 +315,11 @@ func (h *AppLoginHandler) ServeHTTP(reqCtx request.RequestContext) {
 		response.ErrorResponse(w, http.StatusInternalServerError, "keys service not available")
 		return
 	}
-	resourceIDs := loadUserAclResourceIDs(manager.Connector.DB, orgDB, info.ID, userID)
+	resourceIDs, err := loadScopeResourceIDs(orgDB, info.ID, scopes)
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to read the limits of the scopes")
+		return
+	}
 	tokenResp, err := oauth.IssueAppLoginTokens(keysSvc, info.ID, cfg, userID, scopes, resourceIDs)
 	if err != nil {
 		response.ErrorResponse(w, http.StatusInternalServerError, "token signing failed: "+err.Error())

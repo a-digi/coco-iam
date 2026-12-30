@@ -6299,7 +6299,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Generates a new secret and provisioning URI. Not enabled until /confirm succeeds. Calling again before confirming replaces the pending secret.",
+                "description": "Generates a new secret and provisioning URI. Not enabled until /confirm succeeds. Calling again before confirming replaces the pending secret. Refused while MFA is enabled.",
                 "produces": [
                     "application/json"
                 ],
@@ -6316,6 +6316,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "MFA is already enabled",
                         "schema": {
                             "$ref": "#/definitions/response.ErrorBody"
                         }
@@ -9390,7 +9396,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "For admins with must_change_password=true. Accepts a new password and re-issues a full JWT.",
+                "description": "For admins with must_change_password=true. Accepts a new password and re-issues a full JWT. Without a token in the answer, the admin must sign in, for example because MFA is enabled.",
                 "consumes": [
                     "application/json"
                 ],

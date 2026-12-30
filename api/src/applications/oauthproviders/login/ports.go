@@ -23,11 +23,13 @@ import (
 //   ErrUntrustedEmail       → 403 "could not verify IdP email"
 //   ErrLoginDisabled        → 403 "login via this provider is off"
 //   ErrProviderInactive     → 404-ish; provider exists but disabled
+//	ErrUserInactive         → 403 "account is not active"
 var (
 	ErrRegistrationClosed = errors.New("login: registration not allowed")
 	ErrUntrustedEmail     = errors.New("login: IdP did not return a verified email")
 	ErrLoginDisabled      = errors.New("login: provider is not enabled for login")
 	ErrProviderInactive   = errors.New("login: provider row is inactive")
+	ErrUserInactive       = errors.New("login: this account is not active")
 )
 
 // ResolveMode tells the caller which path ResolveLogin took so
@@ -55,11 +57,12 @@ type AppSettings struct {
 type UserLinker interface {
 	// FindByIdentity returns our user_id for a given
 	// (provider, sub) pair. Returns ok=false when no link
-	// exists for that identity.
+	// exists for that identity, and ErrUserInactive when the user is
+	// not active.
 	FindByIdentity(orgID string, provider entity.Provider, sub string) (userID string, ok bool, err error)
 	// FindByEmail returns our user_id whose primary email
 	// matches. Used by the auto-link branch; ok=false when
-	// no match.
+	// no match, and ErrUserInactive when the user is not active.
 	FindByEmail(orgID, email string) (userID string, ok bool, err error)
 	// CreateUserFromIdentity persists a new users row + a
 	// matching identity row in one atomic write. Returns the
@@ -127,6 +130,16 @@ func ResolveLogin(id entity.Identity, cfg entity.ProviderConfig, app AppSettings
 	// No verified email from the IdP.
 	if !canRegister {
 		return "", "", ErrUntrustedEmail
+	}
+	if id.Email != "" {
+		// The email of an existing user needs proof.
+		_, exists, err := linker.FindByEmail(app.OrganizationID, id.Email)
+		if exists || errors.Is(err, ErrUserInactive) {
+			return "", "", ErrUntrustedEmail
+		}
+		if err != nil {
+			return "", "", err
+		}
 	}
 	newID, err := linker.CreateUserFromIdentity(app.OrganizationID, id)
 	if err != nil {

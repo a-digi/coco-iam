@@ -85,12 +85,27 @@ func (m *MicrosoftResolver) FetchIdentity(ctx context.Context, cfg entity.Provid
 		Provider: entity.ProviderMicrosoft,
 		Sub:      out.Sub,
 		Email:    out.Email,
-		// Microsoft's OIDC userinfo endpoint always returns
-		// verified email addresses (the account's primary),
-		// so we treat presence as proof.
-		EmailVerified: out.Email != "",
+		// Microsoft does not say if an email is verified. In the shared
+		// tenants everybody can create a tenant and give its users any
+		// email. Only the admin of one fixed tenant can be trusted.
+		EmailVerified: out.Email != "" && isFixedTenant(firstNonEmpty(cfg.TokenURL, msftDefaultTokenURL)),
 		FirstName:     out.GivenName,
 		LastName:      out.FamilyName,
 		PictureURL:    out.Picture,
 	}, nil
+}
+
+// isFixedTenant is true if tokenURL belongs to one tenant, for example
+// https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/token.
+func isFixedTenant(tokenURL string) bool {
+	u, err := url.Parse(tokenURL)
+	if err != nil {
+		return false
+	}
+	tenant, _, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+	switch strings.ToLower(tenant) {
+	case "", "common", "organizations", "consumers":
+		return false
+	}
+	return true
 }

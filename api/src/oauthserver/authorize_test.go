@@ -90,6 +90,9 @@ func newAuthorizeHandler(reg *fakeRegistry, codes *fakeCodes, consents *fakeCons
 		Codes:    codes,
 		Consents: consents,
 		Auth:     auth,
+		UserMayUseApplication: func(context.Context, string, string) (bool, error) {
+			return true, nil
+		},
 		LoginRedirectURL: func(_ *http.Request, returnTo string) string {
 			return "https://login.example/sign-in?return_to=" + url.QueryEscape(returnTo)
 		},
@@ -432,6 +435,54 @@ func TestAuthorizeHandler_CrossOrgSessionRejected(t *testing.T) {
 	if !strings.Contains(rec.Header().Get("Location"), "error=access_denied") {
 		t.Errorf("want access_denied in redirect: %s", rec.Header().Get("Location"))
 	}
+}
+
+func TestAuthorizeHandler_UserNotAssignedToApplicationGetsNoCode(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		reg := &fakeRegistry{client: activeClient([]string{"https://app.example/cb"}, []string{"openid", "profile", "email"}, false)}
+		codes := &fakeCodes{}
+		consents := &fakeConsents{}
+		h := newAuthorizeHandler(reg, codes, consents, &fakeAuth{user: "user-1", org: "org-1"})
+		var askedApp, askedUser string
+		h.UserMayUseApplication = func(_ context.Context, appID, userID string) (bool, error) {
+			askedApp, askedUser = appID, userID
+			return false, nil
+		}
+		r := authorizeURL(map[string]string{"approve": "yes"})
+		r.Method = method
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+
+		target, _ := url.Parse(w.Header().Get("Location"))
+		if w.Code != http.StatusFound || target.Host != "app.example" ||
+			target.Query().Get("error") != "access_denied" || target.Query().Get("code") != "" {
+			t.Errorf("%s: got %d %s, want access_denied without a code", method, w.Code, target)
+		}
+		if askedApp != "app-1" || askedUser != "user-1" {
+			t.Errorf("%s: asked for app %q and user %q", method, askedApp, askedUser)
+		}
+		if consents.recordCalled {
+			t.Errorf("%s: consent was recorded", method)
+		}
+	}
+}
+
+func TestAuthorizeHandler_FailedApplicationCheckGivesNoCode(t *testing.T) {
+	reg := &fakeRegistry{client: activeClient([]string{"https://app.example/cb"}, []string{"openid", "profile", "email"}, false)}
+	h := newAuthorizeHandler(reg, &fakeCodes{}, &fakeConsents{}, &fakeAuth{user: "user-1", org: "org-1"})
+	check := h.UserMayUseApplication
+	for name, failing := range map[string]func(context.Context, string, string) (bool, error){
+		"check fails":   func(context.Context, string, string) (bool, error) { return true, errors.New("database closed") },
+		"check missing": nil,
+	} {
+		h.UserMayUseApplication = failing
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, authorizeURL(nil))
+		if w.Code != http.StatusInternalServerError || w.Header().Get("Location") != "" {
+			t.Errorf("%s: got %d %s, want 500", name, w.Code, w.Header().Get("Location"))
+		}
+	}
+	h.UserMayUseApplication = check
 }
 
 func TestAuthorizeHandler_BadRedirectURIIsServerRendered(t *testing.T) {

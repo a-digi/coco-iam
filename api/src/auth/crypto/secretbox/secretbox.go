@@ -5,13 +5,12 @@
 //
 // The master key is sourced in this priority order:
 //  1. Env var COCO_IAM_MASTER_KEY — 32 raw bytes base64-std-
-//     encoded. Required in production.
-//  2. Dev fallback — a deterministic key derived from the
-//     constant "coco-iam-dev-master". Good enough for local
-//     development but MUST NEVER ship a prod deployment.
-//
-// The fallback is logged once at process start so operators
-// notice if prod somehow lands on it.
+//     encoded.
+//  2. The key file given to UseKeyFile. The server creates it with a
+//     random key at the first start.
+//  3. A key derived from the constant "coco-iam-dev-master", only for
+//     tests. Everybody can read it in the source code. Values that
+//     older versions encrypted with it can still be decrypted.
 package secretbox
 
 import (
@@ -24,6 +23,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -66,16 +67,64 @@ func loadKey() ([]byte, error) {
 			key = decoded
 			return
 		}
+		if keyFile != "" {
+			key, keyErr = readOrCreateKeyFile(keyFile)
+			return
+		}
 		if DisableDevFallback {
 			keyErr = ErrMissingKey
 			return
 		}
-		// Dev fallback — derive a stable 32-byte key from a
-		// constant seed. Suitable for local development only.
-		sum := sha256.Sum256([]byte(DevMasterKeySeed))
-		key = sum[:]
+		key = devKey()
 	})
 	return key, keyErr
+}
+
+func devKey() []byte {
+	sum := sha256.Sum256([]byte(DevMasterKeySeed))
+	return sum[:]
+}
+
+var keyFile string
+
+// UseKeyFile sets the file for the master key and checks that a key can be
+// loaded. Call it at the start, before the first Encrypt or Decrypt. The env
+// var wins over the file.
+func UseKeyFile(path string) error {
+	keyFile = path
+	_, err := loadKey()
+	return err
+}
+
+func readOrCreateKeyFile(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		fresh := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, fresh); err != nil {
+			return nil, fmt.Errorf("secretbox: create key: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("secretbox: create key folder: %w", err)
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("secretbox: create key file: %w", err)
+		}
+		_, werr := f.WriteString(base64.StdEncoding.EncodeToString(fresh))
+		if err := errors.Join(werr, f.Sync(), f.Close()); err != nil {
+			return nil, fmt.Errorf("secretbox: write key file: %w", err)
+		}
+		return fresh, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("secretbox: read key file: %w", err)
+	}
+	// Never replace a damaged file: the stored secrets need the old key.
+	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || len(k) != 32 {
+		return nil, fmt.Errorf("secretbox: %s does not contain a valid key", path)
+	}
+	return k, nil
 }
 
 // resetForTest clears the lazily-loaded key so tests can switch
@@ -84,6 +133,7 @@ func resetForTest() {
 	once = sync.Once{}
 	key = nil
 	keyErr = nil
+	keyFile = ""
 }
 
 // Encrypt returns the base64-url-encoded ciphertext of plaintext
@@ -113,11 +163,24 @@ func Encrypt(plaintext string) (string, error) {
 // ciphertext is authentic but the wrong key is used (or the
 // value has been tampered with), and ErrCiphertextMalformed for
 // structural problems.
+//
+// A value that an older version encrypted with the known key of the
+// source code is decrypted too.
 func Decrypt(ciphertextB64 string) (string, error) {
 	k, err := loadKey()
 	if err != nil {
 		return "", err
 	}
+	plain, err := decryptWith(k, ciphertextB64)
+	if errors.Is(err, ErrDecrypt) {
+		if old, oldErr := decryptWith(devKey(), ciphertextB64); oldErr == nil {
+			return old, nil
+		}
+	}
+	return plain, err
+}
+
+func decryptWith(k []byte, ciphertextB64 string) (string, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(ciphertextB64)
 	if err != nil {
 		return "", fmt.Errorf("%w: base64: %v", ErrCiphertextMalformed, err)
@@ -139,6 +202,33 @@ func Decrypt(ciphertextB64 string) (string, error) {
 		return "", fmt.Errorf("%w: %v", ErrDecrypt, err)
 	}
 	return string(plain), nil
+}
+
+// encryptedMark is the start of a value from EncryptMarked. It separates it
+// from a clear text value of an older version.
+const encryptedMark = "encrypted:v1:"
+
+// EncryptMarked is Encrypt for columns that held clear text before. An empty
+// value stays empty.
+func EncryptMarked(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	sealed, err := Encrypt(plaintext)
+	if err != nil {
+		return "", err
+	}
+	return encryptedMark + sealed, nil
+}
+
+// DecryptMarked is the inverse of EncryptMarked. A clear text value of an
+// older version is returned as it is.
+func DecryptMarked(stored string) (string, error) {
+	sealed, ok := strings.CutPrefix(stored, encryptedMark)
+	if !ok {
+		return stored, nil
+	}
+	return Decrypt(sealed)
 }
 
 // MaskSecret returns a UI-safe placeholder for a secret value.

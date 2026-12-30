@@ -6,8 +6,6 @@ import (
 
 	"github.com/a-digi/coco-iam/config"
 	"github.com/a-digi/coco-iam/src/activation"
-	user_acl_repo "github.com/a-digi/coco-iam/src/admin/acl/repository"
-	"github.com/a-digi/coco-iam/src/auth/oauth"
 	oauth_lib "github.com/a-digi/coco-oauth/oauth"
 	oauth_model "github.com/a-digi/coco-oauth/oauth/model"
 	"github.com/a-digi/coco-server/server/request"
@@ -30,7 +28,7 @@ type changePasswordResponse struct {
 }
 
 // @Summary     Force password change
-// @Description For admins with must_change_password=true. Accepts a new password and re-issues a full JWT.
+// @Description For admins with must_change_password=true. Accepts a new password and re-issues a full JWT. Without a token in the answer, the admin must sign in, for example because MFA is enabled.
 // @Tags        activation
 // @Accept      json
 // @Produce     json
@@ -95,22 +93,5 @@ func (h *ChangePasswordHandler) ServeHTTP(reqCtx request.RequestContext) {
 		return
 	}
 
-	// Mint a fresh JWT with the user's real scopes — the must-change scope
-	// is intentionally dropped.
-	manager := ctx.GetDatabaseManager()
-	if manager == nil {
-		response.SuccessResponse(w, http.StatusOK, changePasswordResponse{})
-		return
-	}
-	scopes, serr := user_acl_repo.NewUserAclRepository(manager).FindUserScopes(userID)
-	if serr != nil || len(scopes) == 0 {
-		response.SuccessResponse(w, http.StatusOK, changePasswordResponse{})
-		return
-	}
-	tok, tErr := oauth.IssueToken(cfg, userID, scopes)
-	if tErr != nil {
-		response.SuccessResponse(w, http.StatusOK, changePasswordResponse{})
-		return
-	}
-	response.SuccessResponse(w, http.StatusOK, changePasswordResponse{Token: &tok})
+	response.SuccessResponse(w, http.StatusOK, changePasswordResponse{Token: tokenAfterPassword(ctx.GetDatabaseManager(), userID)})
 }

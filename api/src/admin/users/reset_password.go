@@ -3,9 +3,12 @@ package users
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
+	"github.com/a-digi/coco-iam/src/admin/acl"
 	user_entity "github.com/a-digi/coco-iam/src/admin/users/entity"
 	crypto_bcrypt "github.com/a-digi/coco-iam/src/auth/crypto/bcrypt"
+	"github.com/a-digi/coco-iam/src/userrules"
 	"github.com/a-digi/coco-lift/resource/uri"
 	db "github.com/a-digi/coco-orm/orm"
 	"github.com/a-digi/coco-orm/orm/model"
@@ -20,7 +23,7 @@ import (
 // password rather than the caller's, so it could never succeed unless
 // the admin already knew that user's current password). The privilege
 // boundary here is the route's own scope check (admin:users:write +
-// super:admin), not a password the admin has no way of knowing — same
+// super:admin) and acl.CallerMayChange, not a password the admin has no way of knowing — same
 // pattern already used by AdminUserSendActivationHandler. Self-service
 // password changes stay on the separate account/password/change flow,
 // which still requires the caller's current password.
@@ -90,6 +93,24 @@ func (h *AdminUserResetPasswordHandler) ServeHTTP(reqCtx request.RequestContext)
 	}
 	if len(users) == 0 {
 		response.ErrorResponse(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	user := users[0]
+	if !acl.CallerMayChange(reqCtx, w, user.ID, user.IsSuperAdmin) {
+		return
+	}
+
+	passwordRules := userrules.Defaults().Password
+	if store := resolveUserRulesStore(ctx); store != nil {
+		if rules, err := store.GetAdmin(); err == nil {
+			passwordRules = rules.Password
+		}
+	}
+	if violations := userrules.ValidatePassword(passwordRules, userrules.Input{
+		Username: user.Username, Email: user.Email, Password: req.NewPassword,
+	}); len(violations) > 0 {
+		response.ErrorResponse(w, http.StatusBadRequest, strings.Join(violations, " "))
 		return
 	}
 

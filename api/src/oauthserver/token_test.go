@@ -18,13 +18,14 @@ import (
 // ------- fakes ----------------------------------------------------
 
 type fakeRefresh struct {
-	mintRaw    string
-	mintRecord *entity.RefreshToken
-	mintErr    error
-	findRec    *entity.RefreshToken
-	findErr    error
-	rotateCalls int
-	revokeCalls  int
+	mintRaw           string
+	mintRecord        *entity.RefreshToken
+	mintErr           error
+	findRec           *entity.RefreshToken
+	findErr           error
+	rotateErr         error
+	rotateCalls       int
+	revokeCalls       int
 	revokeFamilyCalls int
 }
 
@@ -46,8 +47,14 @@ func (f *fakeRefresh) Mint(_ context.Context, clientRowID, applicationID, userID
 func (f *fakeRefresh) FindUnconsumed(_ context.Context, _ string) (*entity.RefreshToken, error) {
 	return f.findRec, f.findErr
 }
-func (f *fakeRefresh) Rotate(_ context.Context, _, _ string) error { f.rotateCalls++; return nil }
-func (f *fakeRefresh) Revoke(_ context.Context, _ string) error    { f.revokeCalls++; return nil }
+func (f *fakeRefresh) Rotate(ctx context.Context, old *entity.RefreshToken, scopes []string, ttl time.Duration) (string, *entity.RefreshToken, error) {
+	f.rotateCalls++
+	if f.rotateErr != nil {
+		return "", nil, f.rotateErr
+	}
+	return f.Mint(ctx, old.ClientRowID, old.ApplicationID, old.UserID, scopes, ttl)
+}
+func (f *fakeRefresh) Revoke(_ context.Context, _ string) error { f.revokeCalls++; return nil }
 func (f *fakeRefresh) RevokeFamily(_ context.Context, _ string) error {
 	f.revokeFamilyCalls++
 	return nil
@@ -69,8 +76,8 @@ func (f *fakeSigner) SignIDToken(_ context.Context, _ string, _ map[string]any) 
 }
 
 type fakeCodes2 struct {
-	rec    *entity.AuthorizationCode
-	err    error
+	rec      *entity.AuthorizationCode
+	err      error
 	consumed int
 }
 
@@ -86,7 +93,10 @@ func (f *fakeCodes2) ConsumeOnce(_ context.Context, _ string) (*entity.Authoriza
 }
 func (f *fakeCodes2) DeleteExpired(_ context.Context, _ time.Time) (int, error) { return 0, nil }
 
-type fakeRegistry2 struct{ client *entity.Client; err error }
+type fakeRegistry2 struct {
+	client *entity.Client
+	err    error
+}
 
 func (f *fakeRegistry2) FindByClientID(_ context.Context, _, _ string) (*entity.Client, error) {
 	return f.client, f.err
@@ -106,6 +116,12 @@ func newTokenHandler(reg *fakeRegistry2, codes *fakeCodes2, refresh *fakeRefresh
 		Refresh: refresh,
 		Claims:  claims,
 		Signer:  signer,
+		UserMayUseApplication: func(context.Context, string, string) (bool, error) {
+			return true, nil
+		},
+		LoadUserRoles: func(context.Context, string, string) ([]string, error) {
+			return nil, nil
+		},
 	}
 }
 
@@ -124,6 +140,7 @@ func sampleClient() *entity.Client {
 
 // PKCE pair we reuse across tests.
 const sampleVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
 var sampleChallenge = pkce.DeriveChallenge(sampleVerifier)
 
 func tokenForm(extra map[string]string) *http.Request {
@@ -189,8 +206,8 @@ func TestToken_AuthorizationCode_HappyPath(t *testing.T) {
 func TestToken_AuthorizationCode_OfflineAccessIssuesRefresh(t *testing.T) {
 	codes := &fakeCodes2{rec: &entity.AuthorizationCode{
 		ClientRowID: "client-row-1", ApplicationID: "app-1", UserID: "user-1",
-		RedirectURI: "https://app.example/cb",
-		Scopes: []string{"openid", "offline_access"},
+		RedirectURI:   "https://app.example/cb",
+		Scopes:        []string{"openid", "offline_access"},
 		CodeChallenge: sampleChallenge, CodeChallengeMethod: "S256",
 	}}
 	rt := &fakeRefresh{mintRaw: "REFRESH"}
@@ -209,8 +226,8 @@ func TestToken_AuthorizationCode_OfflineAccessIssuesRefresh(t *testing.T) {
 func TestToken_AuthorizationCode_RejectedRedirectURIMismatch(t *testing.T) {
 	codes := &fakeCodes2{rec: &entity.AuthorizationCode{
 		ClientRowID: "client-row-1", ApplicationID: "app-1", UserID: "u",
-		RedirectURI: "https://app.example/cb",
-		Scopes: []string{"openid"},
+		RedirectURI:   "https://app.example/cb",
+		Scopes:        []string{"openid"},
 		CodeChallenge: sampleChallenge, CodeChallengeMethod: "S256",
 	}}
 	h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, codes,
@@ -226,8 +243,8 @@ func TestToken_AuthorizationCode_RejectedRedirectURIMismatch(t *testing.T) {
 func TestToken_AuthorizationCode_PKCEMismatch(t *testing.T) {
 	codes := &fakeCodes2{rec: &entity.AuthorizationCode{
 		ClientRowID: "client-row-1", ApplicationID: "app-1", UserID: "u",
-		RedirectURI: "https://app.example/cb",
-		Scopes: []string{"openid"},
+		RedirectURI:   "https://app.example/cb",
+		Scopes:        []string{"openid"},
 		CodeChallenge: sampleChallenge, CodeChallengeMethod: "S256",
 	}}
 	h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, codes,
@@ -248,8 +265,8 @@ func TestToken_AuthorizationCode_PKCEMismatch(t *testing.T) {
 func TestToken_AuthorizationCode_CrossClientCodeRejected(t *testing.T) {
 	codes := &fakeCodes2{rec: &entity.AuthorizationCode{
 		ClientRowID: "OTHER-CLIENT", ApplicationID: "app-1", UserID: "u",
-		RedirectURI: "https://app.example/cb",
-		Scopes: []string{"openid"},
+		RedirectURI:   "https://app.example/cb",
+		Scopes:        []string{"openid"},
 		CodeChallenge: sampleChallenge, CodeChallengeMethod: "S256",
 	}}
 	h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, codes,
@@ -354,23 +371,48 @@ func TestToken_Refresh_ScopeWideningRejected(t *testing.T) {
 	}
 }
 
-func TestToken_Refresh_ReplayDetected(t *testing.T) {
-	rt := &fakeRefresh{findErr: entity.ErrReplayDetected}
+func TestToken_Refresh_ReplayEndsTheFamily(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		client     string
+		replacedAt time.Time
+		wantEnded  int
+	}{
+		"used again later":              {"client-row-1", now.Add(-time.Minute), 1},
+		"used twice at the same moment": {"client-row-1", now.Add(-time.Second), 0},
+		"token of another client":       {"OTHER-CLIENT", now.Add(-time.Minute), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := &fakeRefresh{findErr: entity.ErrReplayDetected, findRec: &entity.RefreshToken{
+				ID: "old-id", ClientRowID: tc.client,
+				RevokedAt: tc.replacedAt.Format(time.RFC3339Nano), ReplacedByID: "new-id",
+			}}
+			h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, &fakeCodes2{}, rt,
+				&fakeClaims{}, &fakeSigner{access: "x"})
+			h.Now = func() time.Time { return now }
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, renewForm())
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_grant") {
+				t.Errorf("want 400 invalid_grant, got %d %s", rec.Code, rec.Body.String())
+			}
+			if rt.revokeFamilyCalls != tc.wantEnded {
+				t.Errorf("want %d ended families, got %d", tc.wantEnded, rt.revokeFamilyCalls)
+			}
+		})
+	}
+}
+
+func TestToken_Refresh_LoserOfARaceGetsNoTokens(t *testing.T) {
+	rt := &fakeRefresh{rotateErr: entity.ErrReplayDetected, findRec: &entity.RefreshToken{
+		ID: "old-id", ClientRowID: "client-row-1", UserID: "user-1",
+		Scopes: []string{"openid", "offline_access"},
+	}}
 	h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, &fakeCodes2{}, rt,
-		&fakeClaims{}, &fakeSigner{access: "x"})
-
-	form := url.Values{}
-	form.Set("client_id", "cid-1")
-	form.Set("client_secret", "s")
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", "REPLAYED")
-	r := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
+		&fakeClaims{}, &fakeSigner{access: "ACCESS", idToken: "ID"})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, r)
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("want 400 invalid_grant, got %d", rec.Code)
+	h.ServeHTTP(rec, renewForm())
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "ACCESS") {
+		t.Errorf("want 400 without tokens, got %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -392,6 +434,82 @@ func TestToken_Refresh_TokenForDifferentClientRejected(t *testing.T) {
 	h.ServeHTTP(rec, r)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("want 400, got %d", rec.Code)
+	}
+}
+
+func renewForm() *http.Request {
+	form := url.Values{}
+	form.Set("client_id", "cid-1")
+	form.Set("client_secret", "s")
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", "OLD")
+	r := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return r
+}
+
+func TestToken_Refresh_ChecksTheUserAgain(t *testing.T) {
+	type mayUse = func(context.Context, string, string) (bool, error)
+	type loadRoles = func(context.Context, string, string) ([]string, error)
+	yes := func(context.Context, string, string) (bool, error) { return true, nil }
+	noRoles := func(context.Context, string, string) ([]string, error) { return nil, nil }
+	broken := errors.New("database closed")
+	for name, c := range map[string]struct {
+		mayUse mayUse
+		roles  loadRoles
+		status int
+		code   string
+	}{
+		"not assigned any more": {func(_ context.Context, appID, userID string) (bool, error) {
+			return appID != "app-1" || userID != "user-1", nil
+		}, noRoles, http.StatusBadRequest, "invalid_grant"},
+		"check fails":   {func(context.Context, string, string) (bool, error) { return true, broken }, noRoles, http.StatusInternalServerError, "server_error"},
+		"roles fail":    {yes, func(context.Context, string, string) ([]string, error) { return []string{"admin"}, broken }, http.StatusInternalServerError, "server_error"},
+		"check missing": {nil, noRoles, http.StatusInternalServerError, "server_error"},
+		"roles missing": {yes, nil, http.StatusInternalServerError, "server_error"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := &fakeRefresh{mintRaw: "NEW", findRec: &entity.RefreshToken{
+				ID: "old-id", ClientRowID: "client-row-1", UserID: "user-1", Scopes: []string{"openid", "offline_access"},
+			}}
+			h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, &fakeCodes2{}, rt, &fakeClaims{}, &fakeSigner{access: "AT", idToken: "IDT"})
+			h.UserMayUseApplication, h.LoadUserRoles = c.mayUse, c.roles
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, renewForm())
+			var body map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code != c.status || body["error"] != c.code || body["access_token"] != nil {
+				t.Errorf("got %d %s, want %d %s without a token", rec.Code, rec.Body.String(), c.status, c.code)
+			}
+			if rt.mintRecord != nil || rt.rotateCalls != 0 {
+				t.Error("a refused renewal must not touch the refresh tokens")
+			}
+		})
+	}
+}
+
+func TestToken_Refresh_TakesAwayLostRolesAndAddsNone(t *testing.T) {
+	rt := &fakeRefresh{mintRaw: "NEW", findRec: &entity.RefreshToken{
+		ID: "old-id", ClientRowID: "client-row-1", UserID: "user-1",
+		Scopes: []string{"openid", "offline_access", "admin:all", "reports:read"},
+	}}
+	h := newTokenHandler(&fakeRegistry2{client: sampleClient()}, &fakeCodes2{}, rt, &fakeClaims{}, &fakeSigner{access: "AT", idToken: "IDT"})
+	h.LoadUserRoles = func(_ context.Context, appID, userID string) ([]string, error) {
+		if appID != "app-1" || userID != "user-1" {
+			t.Errorf("asked for app %q and user %q", appID, userID)
+		}
+		return []string{"reports:read", "reports:write"}, nil
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, renewForm())
+	var out TokenResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	const want = "openid offline_access reports:read"
+	if rec.Code != http.StatusOK || out.Scope != want {
+		t.Fatalf("got %d with scopes %q, want %q", rec.Code, out.Scope, want)
+	}
+	if got := strings.Join(rt.mintRecord.Scopes, " "); got != want {
+		t.Errorf("new refresh token has scopes %q, want %q", got, want)
 	}
 }
 

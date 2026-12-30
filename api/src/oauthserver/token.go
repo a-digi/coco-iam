@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,12 +22,6 @@ import (
 //   - refresh_token (with rotation)
 //
 // All other grant types return unsupported_grant_type.
-//
-// IMPORTANT: each HTTP request must use a fresh TokenHandler
-// instance — the lastMintedRefreshID field carries per-request
-// state. The wiring layer mints one TokenHandler per request
-// inside its route builder; library tests instantiate one per
-// test case.
 type TokenHandler struct {
 	ApplicationIDFromRequest func(r *http.Request) (applicationID, organizationID string, err error)
 	Clients                  ClientRegistry
@@ -36,13 +31,18 @@ type TokenHandler struct {
 	Signer                   TokenSigner
 	IssuerFromRequest        func(r *http.Request, applicationID string) string
 	Now                      func() time.Time
-
-	// lastMintedRefreshID is set by issueAndRespond after
-	// minting a fresh refresh token so handleRefresh can
-	// rotate the consumed one. Per-request state — see the
-	// struct docstring.
-	lastMintedRefreshID string
+	// UserMayUseApplication reports whether the user is still
+	// assigned to the application. Asked on every renewal, because
+	// a refresh token outlives the assignment. Required.
+	UserMayUseApplication func(ctx context.Context, appID, userID string) (bool, error)
+	// LoadUserRoles returns the roles the user has now. A renewed
+	// token loses every role that is not among them. Required.
+	LoadUserRoles func(ctx context.Context, appID, userID string) ([]string, error)
 }
+
+// A second use right after the first one is a client that asks twice
+// at the same moment. It is refused, but it does not end the session.
+const replayGrace = 10 * time.Second
 
 // TokenResponse mirrors RFC 6749 §5.1.
 type TokenResponse struct {
@@ -74,7 +74,8 @@ type TokenResponse struct {
 func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h == nil || h.Clients == nil || h.Codes == nil ||
 		h.Refresh == nil || h.Claims == nil || h.Signer == nil ||
-		h.ApplicationIDFromRequest == nil || h.IssuerFromRequest == nil {
+		h.ApplicationIDFromRequest == nil || h.IssuerFromRequest == nil ||
+		h.UserMayUseApplication == nil || h.LoadUserRoles == nil {
 		writeJSONError(w, entity.ErrCodeServerError, "token handler not configured", http.StatusInternalServerError)
 		return
 	}
@@ -173,7 +174,7 @@ func (h *TokenHandler) handleCode(w http.ResponseWriter, r *http.Request, client
 			return
 		}
 	}
-	h.issueAndRespond(w, r, client, appID, orgID, rec.UserID, rec.Scopes, rec.Nonce)
+	h.issueAndRespond(w, r, client, appID, orgID, rec.UserID, rec.Scopes, rec.Nonce, nil)
 }
 
 func (h *TokenHandler) handleRefresh(w http.ResponseWriter, r *http.Request, client *entity.Client, appID, orgID string) {
@@ -185,16 +186,14 @@ func (h *TokenHandler) handleRefresh(w http.ResponseWriter, r *http.Request, cli
 	rec, err := h.Refresh.FindUnconsumed(r.Context(), raw)
 	if err != nil {
 		if errors.Is(err, entity.ErrReplayDetected) {
-			// Burn the family + reject. RFC 6819 §5.2.2.3.
-			// rec is nil here; FindUnconsumed signals replay
-			// without returning the row, so we revoke by
-			// looking the (now-revoked) row up via a second
-			// path. The store's RevokeFamily walks the chain
-			// from any member id, but we don't have the id —
-			// best-effort we revoke the family rooted at the
-			// row that holds this token_hash via the public
-			// store helper. If that helper is unavailable
-			// the security degradation is logged elsewhere.
+			// Nobody knows whether the thief or the owner holds the
+			// newest token, so all of them end (RFC 9700 §4.14.2).
+			if rec.ClientRowID == client.ID && !h.replacedJustNow(rec) {
+				if err := h.Refresh.RevokeFamily(r.Context(), rec.ID); err != nil {
+					writeJSONError(w, entity.ErrCodeServerError, "could not end the session", http.StatusInternalServerError)
+					return
+				}
+			}
 			writeJSONError(w, entity.ErrCodeInvalidGrant, "refresh token replay detected", http.StatusBadRequest)
 			return
 		}
@@ -209,6 +208,22 @@ func (h *TokenHandler) handleRefresh(w http.ResponseWriter, r *http.Request, cli
 		writeJSONError(w, entity.ErrCodeInvalidGrant, "refresh token does not belong to this client", http.StatusBadRequest)
 		return
 	}
+	// The assignment and the roles may have changed since the
+	// refresh token was issued.
+	allowed, err := h.UserMayUseApplication(r.Context(), appID, rec.UserID)
+	if err != nil {
+		writeJSONError(w, entity.ErrCodeServerError, "could not check the application access", http.StatusInternalServerError)
+		return
+	}
+	if !allowed {
+		writeJSONError(w, entity.ErrCodeInvalidGrant, "user is not assigned to this application", http.StatusBadRequest)
+		return
+	}
+	roles, err := h.LoadUserRoles(r.Context(), appID, rec.UserID)
+	if err != nil {
+		writeJSONError(w, entity.ErrCodeServerError, "could not load the user roles", http.StatusInternalServerError)
+		return
+	}
 	// Optional scope narrowing — caller may request a subset
 	// of the originally granted scopes (RFC 6749 §6).
 	requested := scope.Parse(r.PostFormValue("scope"))
@@ -220,21 +235,22 @@ func (h *TokenHandler) handleRefresh(w http.ResponseWriter, r *http.Request, cli
 		}
 		final = requested
 	}
+	// Keep what the client may request plus the roles the user
+	// still has. Nothing is added: a new role needs a new sign-in.
+	final = scope.FilterAllowed(final, slices.Concat(client.AllowedScopes, roles))
 
-	// Mint the new triple FIRST so a mint failure leaves the
-	// old refresh token usable for retry. After the response
-	// is committed we mark the old token rotated.
-	h.issueAndRespond(w, r, client, appID, orgID, rec.UserID, final, "")
-	if h.lastMintedRefreshID != "" {
-		_ = h.Refresh.Rotate(r.Context(), rec.ID, h.lastMintedRefreshID)
-	}
+	h.issueAndRespond(w, r, client, appID, orgID, rec.UserID, final, "", rec)
+}
+
+func (h *TokenHandler) replacedJustNow(rec *entity.RefreshToken) bool {
+	replaced, err := time.Parse(time.RFC3339Nano, rec.RevokedAt)
+	return err == nil && h.now().Before(replaced.Add(replayGrace))
 }
 
 // issueAndRespond mints the access (+ optional id + refresh)
-// triple and writes the JSON response. After a successful
-// refresh-token mint, lastMintedRefreshID is set so the
-// caller can rotate the consumed token.
-func (h *TokenHandler) issueAndRespond(w http.ResponseWriter, r *http.Request, client *entity.Client, appID, orgID, userID string, scopes []string, nonce string) {
+// triple and writes the JSON response. On a renewal, used is the
+// refresh token that the new one replaces.
+func (h *TokenHandler) issueAndRespond(w http.ResponseWriter, r *http.Request, client *entity.Client, appID, orgID, userID string, scopes []string, nonce string, used *entity.RefreshToken) {
 	now := h.now()
 	accessTTL := time.Duration(client.AccessTokenTTL) * time.Second
 	if accessTTL <= 0 {
@@ -278,13 +294,22 @@ func (h *TokenHandler) issueAndRespond(w http.ResponseWriter, r *http.Request, c
 		resp.IDToken = idToken
 	}
 	if scope.TriggersOfflineAccess(scopes) {
-		raw, rec, err := h.Refresh.Mint(r.Context(), client.ID, appID, userID, scopes, time.Duration(client.RefreshTokenTTL)*time.Second)
+		ttl := time.Duration(client.RefreshTokenTTL) * time.Second
+		var raw string
+		if used != nil {
+			raw, _, err = h.Refresh.Rotate(r.Context(), used, scopes, ttl)
+		} else {
+			raw, _, err = h.Refresh.Mint(r.Context(), client.ID, appID, userID, scopes, ttl)
+		}
+		if errors.Is(err, entity.ErrReplayDetected) {
+			writeJSONError(w, entity.ErrCodeInvalidGrant, "refresh token replay detected", http.StatusBadRequest)
+			return
+		}
 		if err != nil {
 			writeJSONError(w, entity.ErrCodeServerError, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		resp.RefreshToken = raw
-		h.lastMintedRefreshID = rec.ID
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

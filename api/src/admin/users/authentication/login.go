@@ -12,6 +12,7 @@ import (
 	"github.com/a-digi/coco-iam/src/admin/security/loginlog"
 	passwordexpiry "github.com/a-digi/coco-iam/src/admin/users/passwordexpiry"
 	user_repository "github.com/a-digi/coco-iam/src/admin/users/repository/query"
+	"github.com/a-digi/coco-iam/src/auth/crypto/bcrypt"
 	auth_db "github.com/a-digi/coco-iam/src/auth/database"
 	auth_entity "github.com/a-digi/coco-iam/src/auth/database/entity"
 	auth_query "github.com/a-digi/coco-iam/src/auth/database/repository/query"
@@ -81,11 +82,13 @@ func (h *DatabaseAuthenticationLogin) ServeHTTP(reqCtx request.RequestContext) {
 		// Same response as a wrong password below — deliberately no
 		// user-enumeration signal — but the logged reason still
 		// distinguishes the two internally.
+		bcrypt.VerifyForUnknownUser(creds.Password)
 		loginlog.Record(reqCtx, "", creds.Username, false, "invalid_credentials")
 		response.ErrorResponse(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	if !user.IsActive {
+		bcrypt.VerifyForUnknownUser(creds.Password)
 		loginlog.Record(reqCtx, user.ID, creds.Username, false, "inactive_user")
 		response.ErrorResponse(w, http.StatusUnauthorized, "invalid credentials")
 		return

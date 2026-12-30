@@ -184,6 +184,27 @@ routes:
             scopes:
               - admin:users:acl:read
               - admin:users:acl
+          - path: /{res:admin_acl}/{id}
+            method: PATCH
+            executor: ApiResourceHandler
+            security: authenticated
+            scopes:
+              - admin:users:acl:write
+              - admin:users:acl
+          - path: /{res:admin_acl}/{id}
+            method: PUT
+            executor: ApiResourceHandler
+            security: authenticated
+            scopes:
+              - admin:users:acl:write
+              - admin:users:acl
+          - path: /{res:admin_acl}/{id}
+            method: DELETE
+            executor: ApiResourceHandler
+            security: authenticated
+            scopes:
+              - admin:users:acl:delete
+              - admin:users:acl
           - path: /{res:admin_groups}
             method: GET
             executor: ApiResourceHandler
@@ -771,8 +792,7 @@ routes:
             executor: AdminQueueTaskPayloadHandler
             security: authenticated
             scopes:
-              - admin:queue:read
-              - admin:queue
+              # Mails in the queue contain links to set a password.
               - super:admin
           - path: /mail/test
             method: POST

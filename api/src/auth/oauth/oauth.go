@@ -10,6 +10,7 @@ import (
 	oauth_lib "github.com/a-digi/coco-oauth/oauth"
 	oauth_model "github.com/a-digi/coco-oauth/oauth/model"
 	jwtv5 "github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 const (
@@ -130,6 +131,8 @@ func signRS256(priv *rsa.PrivateKey, issuer, audience, subject, kid string, scop
 		"sub": subject,
 		"exp": exp.Unix(),
 		"iat": time.Now().Unix(),
+		// Two sign-ins in the same second must not give the same token.
+		"jti": uuid.New().String(),
 	}
 	if len(scopes) > 0 {
 		claims["scope"] = strings.Join(scopes, " ")

@@ -139,7 +139,22 @@ func serve(t *testing.T, method, path string, h interface {
 	ServeHTTP(reqCtx request.RequestContext)
 }) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest(method, path, nil)
+	return serveWith(t, httptest.NewRequest(method, path, nil), h)
+}
+
+// inBrowser is a callback request from the browser that started the sign-in.
+func inBrowser(path, state string) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	r.AddCookie(&http.Cookie{Name: stateCookieName(state), Value: state})
+	return r
+}
+
+func registrationOpen(string) (bool, error) { return true, nil }
+
+func serveWith(t *testing.T, r *http.Request, h interface {
+	ServeHTTP(reqCtx request.RequestContext)
+}) *httptest.ResponseRecorder {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	reqCtx := request.NewContext(rec, r, nil)
 	h.ServeHTTP(reqCtx)
@@ -315,9 +330,10 @@ func TestCallback_HappyPathMintsTokensAndRedirects(t *testing.T) {
 	disp := &recordingDispatcher{}
 
 	h := &CallbackHandler{
-		Slugs:     &fakeSlugs{appID: "app-1", orgID: "org-1"},
-		Providers: &fakeProviders{cfg: &cfg},
-		State:     state,
+		AppAllowsRegistration: registrationOpen,
+		Slugs:                 &fakeSlugs{appID: "app-1", orgID: "org-1"},
+		Providers:             &fakeProviders{cfg: &cfg},
+		State:                 state,
 		Resolvers: resolverFactoryOf(&fakeResolver{
 			access: "access-from-idp",
 			identity: entity.Identity{
@@ -330,9 +346,7 @@ func TestCallback_HappyPathMintsTokensAndRedirects(t *testing.T) {
 		Dispatcher:  disp,
 		RedirectURI: "https://us.example",
 	}
-	rec := serve(t, http.MethodGet,
-		"/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State,
-		h)
+	rec := serveWith(t, inBrowser("/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State, req.State), h)
 	if rec.Code != http.StatusFound {
 		t.Fatalf("want 302, got %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -396,17 +410,16 @@ func TestCallback_ExchangeFailureSurfacesAs400(t *testing.T) {
 	})
 	cfg := activeCfg()
 	h := &CallbackHandler{
-		Slugs:     &fakeSlugs{appID: "app-1", orgID: "org-1"},
-		Providers: &fakeProviders{cfg: &cfg},
-		State:     state,
-		Resolvers: resolverFactoryOf(&fakeResolver{exchangeErr: errors.New("boom")}),
-		Linker:    &fakeLinker{},
-		Tokens:    &fakeTokens{},
-		Dispatcher: &recordingDispatcher{},
+		AppAllowsRegistration: registrationOpen,
+		Slugs:                 &fakeSlugs{appID: "app-1", orgID: "org-1"},
+		Providers:             &fakeProviders{cfg: &cfg},
+		State:                 state,
+		Resolvers:             resolverFactoryOf(&fakeResolver{exchangeErr: errors.New("boom")}),
+		Linker:                &fakeLinker{},
+		Tokens:                &fakeTokens{},
+		Dispatcher:            &recordingDispatcher{},
 	}
-	rec := serve(t, http.MethodGet,
-		"/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State,
-		h)
+	rec := serveWith(t, inBrowser("/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State, req.State), h)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("want 400, got %d", rec.Code)
 	}
@@ -421,9 +434,10 @@ func TestCallback_RegistrationClosedSurfacesAs403(t *testing.T) {
 	cfg.AllowRegistration = false
 	lk := &fakeLinker{} // no identity, email miss, registration closed
 	h := &CallbackHandler{
-		Slugs:     &fakeSlugs{appID: "app-1", orgID: "org-1"},
-		Providers: &fakeProviders{cfg: &cfg},
-		State:     state,
+		AppAllowsRegistration: registrationOpen,
+		Slugs:                 &fakeSlugs{appID: "app-1", orgID: "org-1"},
+		Providers:             &fakeProviders{cfg: &cfg},
+		State:                 state,
 		Resolvers: resolverFactoryOf(&fakeResolver{
 			identity: entity.Identity{
 				Provider: entity.ProviderGoogle, Sub: "new",
@@ -434,11 +448,70 @@ func TestCallback_RegistrationClosedSurfacesAs403(t *testing.T) {
 		Tokens:     &fakeTokens{},
 		Dispatcher: &recordingDispatcher{},
 	}
-	rec := serve(t, http.MethodGet,
-		"/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State,
-		h)
+	rec := serveWith(t, inBrowser("/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State, req.State), h)
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("want 403, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCallback_OnlyTheBrowserThatStartedCanFinish(t *testing.T) {
+	cfg := activeCfg()
+	state := openStateStore(t)
+	tokens := &fakeTokens{access: "AT", refresh: "RT"}
+	started := serve(t, http.MethodGet,
+		"/a/acme/prod/web/auth/oauth/google/authorize?return_url=https%3A%2F%2Fapp%2Fcb",
+		&AuthorizeHandler{
+			Slugs: &fakeSlugs{appID: "app-1", orgID: "org-1"}, Providers: &fakeProviders{cfg: &cfg}, State: state,
+			Resolvers: resolverFactoryOf(&fakeResolver{authorizeURL: "https://idp"}), LoginSettings: &fakeLoginSettings{redirectURL: "https://app/cb"},
+		})
+	cookies := started.Result().Cookies()
+	if started.Code != http.StatusFound || len(cookies) != 1 {
+		t.Fatalf("want a redirect with one cookie, got %d %v", started.Code, cookies)
+	}
+	if c := cookies[0]; !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode {
+		t.Errorf("cookie is not protected: %v", c)
+	}
+	callback := &CallbackHandler{
+		Slugs: &fakeSlugs{appID: "app-1", orgID: "org-1"}, Providers: &fakeProviders{cfg: &cfg}, State: state,
+		Resolvers: resolverFactoryOf(&fakeResolver{identity: entity.Identity{Sub: "sub-known"}}),
+		Linker:    &fakeLinker{byIdentity: map[string]string{key(entity.ProviderGoogle, "sub-known"): "user-1"}},
+		Tokens:    tokens, Dispatcher: &recordingDispatcher{}, AppAllowsRegistration: registrationOpen,
+	}
+	path := "/a/acme/prod/web/auth/oauth/google/callback?code=C&state=" + cookies[0].Value
+	if rec := serve(t, http.MethodGet, path, callback); rec.Code != http.StatusBadRequest || tokens.calls != 0 {
+		t.Errorf("other browser: want 400 without token, got %d", rec.Code)
+	}
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	r.AddCookie(cookies[0])
+	if rec := serveWith(t, r, callback); rec.Code != http.StatusFound || tokens.calls != 1 {
+		t.Errorf("same browser: want 302 with token, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCallback_RegistrationSwitchOfTheApplication(t *testing.T) {
+	cfg := activeCfg()
+	cfg.AllowRegistration = true
+	for _, tc := range []struct {
+		read func(string) (bool, error)
+		want int
+	}{
+		{registrationOpen, http.StatusFound},
+		{func(string) (bool, error) { return false, nil }, http.StatusForbidden},
+		{func(string) (bool, error) { return false, errors.New("boom") }, http.StatusInternalServerError},
+	} {
+		state := openStateStore(t)
+		req, _, err := state.StartAuthRequest(authstate.StartInput{ApplicationID: "app-1", Provider: "google", ReturnURL: "https://app/cb"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := serveWith(t, inBrowser("/a/acme/prod/web/auth/oauth/google/callback?code=C&state="+req.State, req.State), &CallbackHandler{
+			Slugs: &fakeSlugs{appID: "app-1", orgID: "org-1"}, Providers: &fakeProviders{cfg: &cfg}, State: state,
+			Resolvers: resolverFactoryOf(&fakeResolver{identity: entity.Identity{Sub: "new", Email: "new@example.com", EmailVerified: true}}),
+			Linker:    &fakeLinker{}, Tokens: &fakeTokens{}, Dispatcher: &recordingDispatcher{}, AppAllowsRegistration: tc.read,
+		})
+		if rec.Code != tc.want {
+			t.Errorf("want %d, got %d %s", tc.want, rec.Code, rec.Body.String())
+		}
 	}
 }
 

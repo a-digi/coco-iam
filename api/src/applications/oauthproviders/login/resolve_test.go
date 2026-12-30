@@ -201,27 +201,34 @@ func TestResolve_UnverifiedEmailRejectedWhenRegistrationClosed(t *testing.T) {
 
 func TestResolve_UnverifiedEmailStillRegistersWhenAllowed(t *testing.T) {
 	// GitHub private-email path: no email or unverified. When
-	// registration is open we create a fresh account and move
-	// on — email-match linking is skipped.
-	lk := &fakeLinker{
-		byEmail: map[string]string{"should-not-hit@example.com": "user-Z"},
-	}
+	// registration is open we create a fresh account.
+	lk := &fakeLinker{}
 	id := entity.Identity{
 		Provider: entity.ProviderGitHub, Sub: "gh-1",
-		Email: "should-not-hit@example.com", EmailVerified: false,
+		Email: "nobody-has-it@example.com", EmailVerified: false,
 	}
-	uid, mode, err := ResolveLogin(id, cfg(true, true), appSettings(true), lk)
-	if err != nil {
-		t.Fatalf("ResolveLogin: %v", err)
+	_, mode, err := ResolveLogin(id, cfg(true, true), appSettings(true), lk)
+	if err != nil || mode != ModeRegistered {
+		t.Fatalf("want a new user, got %q %v", mode, err)
 	}
-	if mode != ModeRegistered {
-		t.Errorf("mode: got %s want registered", mode)
-	}
-	if uid == "user-Z" {
-		t.Errorf("must not match by email when email is unverified")
-	}
-	if len(lk.linkCalls) != 0 {
-		t.Error("must not call LinkIdentity on unverified email")
+}
+
+func TestResolve_UnverifiedEmailOfAnExistingUserIsRejected(t *testing.T) {
+	for name, lk := range map[string]*fakeLinker{
+		"active":   {byEmail: map[string]string{"taken@example.com": "user-Z"}},
+		"inactive": {findEmailErr: ErrUserInactive},
+	} {
+		id := entity.Identity{
+			Provider: entity.ProviderGitHub, Sub: "gh-1",
+			Email: "taken@example.com", EmailVerified: false,
+		}
+		_, _, err := ResolveLogin(id, cfg(true, true), appSettings(true), lk)
+		if !errors.Is(err, ErrUntrustedEmail) {
+			t.Errorf("%s: want ErrUntrustedEmail, got %v", name, err)
+		}
+		if len(lk.linkCalls)+len(lk.createCalls) != 0 {
+			t.Errorf("%s: nothing may be written", name)
+		}
 	}
 }
 

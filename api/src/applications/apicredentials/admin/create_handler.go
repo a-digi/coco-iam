@@ -150,7 +150,8 @@ func validatePurposes(in []string) ([]string, error) {
 		return nil, errors.New("purposes must include at least one value")
 	}
 	known := map[string]bool{
-		purpose.SecurityKeyRead.String(): true,
+		purpose.SecurityKeyRead.String():        true,
+		purpose.PrivateSecurityKeyRead.String(): true,
 	}
 	seen := map[string]bool{}
 	out := make([]string, 0, len(in))

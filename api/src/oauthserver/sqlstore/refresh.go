@@ -54,6 +54,21 @@ func NewRefreshRepoWithOrgResolver(resolve func(orgID string) (*sql.DB, error), 
 // Mint generates a new refresh token, persists its hash, and
 // returns the raw value the caller ships to the client.
 func (r *RefreshRepo) Mint(ctx context.Context, clientRowID, applicationID, userID string, scopes []string, ttl time.Duration) (string, *entity.RefreshToken, error) {
+	raw, rt, err := r.newRefreshToken(clientRowID, applicationID, userID, scopes, ttl)
+	if err != nil {
+		return "", nil, err
+	}
+	tokenDB, err := r.tokenDBByApplication(ctx, applicationID)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := insertRefresh(ctx, tokenDB, rt); err != nil {
+		return "", nil, err
+	}
+	return raw, rt, nil
+}
+
+func (r *RefreshRepo) newRefreshToken(clientRowID, applicationID, userID string, scopes []string, ttl time.Duration) (string, *entity.RefreshToken, error) {
 	if ttl <= 0 {
 		ttl = 14 * 24 * time.Hour
 	}
@@ -61,73 +76,43 @@ func (r *RefreshRepo) Mint(ctx context.Context, clientRowID, applicationID, user
 	if err != nil {
 		return "", nil, fmt.Errorf("sqlstore: refresh mint: %w", err)
 	}
-	hash := tokenid.Hash(raw)
-	scopesJSON, _ := json.Marshal(scopes)
-	id := uuid.New().String()
 	now := r.Now().UTC()
-
-	rt := &entity.RefreshToken{
-		ID:            id,
-		TokenHash:     hash,
+	return raw, &entity.RefreshToken{
+		ID:            uuid.New().String(),
+		TokenHash:     tokenid.Hash(raw),
 		ClientRowID:   clientRowID,
 		ApplicationID: applicationID,
 		UserID:        userID,
 		Scopes:        scopes,
 		IssuedAt:      now.Format(time.RFC3339Nano),
 		ExpiresAt:     now.Add(ttl).Format(time.RFC3339Nano),
-	}
+	}, nil
+}
 
-	if r.resolve != nil {
-		// Multi-DB mode.
-		var orgID string
-		if r.appResolve != nil {
-			var rerr error
-			orgID, rerr = r.appResolve(applicationID)
-			if rerr != nil {
-				return "", nil, fmt.Errorf("sqlstore: lookup org for app %s: %w", applicationID, rerr)
-			}
-		} else if err := r.mainDB.QueryRowContext(ctx,
-			`SELECT org_id FROM application_org_index WHERE application_id = ? LIMIT 1`,
-			applicationID,
-		).Scan(&orgID); err != nil {
-			return "", nil, fmt.Errorf("sqlstore: lookup org for app %s: %w", applicationID, err)
-		}
-		orgDB, err := r.resolve(orgID)
-		if err != nil {
-			return "", nil, fmt.Errorf("sqlstore: open org db %s: %w", orgID, err)
-		}
-		_, err = orgDB.ExecContext(ctx,
-			`INSERT INTO oauth_refresh_tokens
-			 (id, token_hash, client_row_id, application_id, user_id, scopes, issued_at, expires_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, hash, clientRowID, applicationID, userID, string(scopesJSON),
-			rt.IssuedAt, rt.ExpiresAt,
-		)
-		if err != nil {
-			return "", nil, fmt.Errorf("sqlstore: insert refresh: %w", err)
-		}
-		return raw, rt, nil
-	}
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
-	// Single-DB mode.
-	_, err = r.mainDB.ExecContext(ctx,
+func insertRefresh(ctx context.Context, db execer, rt *entity.RefreshToken) error {
+	scopesJSON, _ := json.Marshal(rt.Scopes)
+	if _, err := db.ExecContext(ctx,
 		`INSERT INTO oauth_refresh_tokens
 		 (id, token_hash, client_row_id, application_id, user_id, scopes, issued_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, hash, clientRowID, applicationID, userID, string(scopesJSON),
+		rt.ID, rt.TokenHash, rt.ClientRowID, rt.ApplicationID, rt.UserID, string(scopesJSON),
 		rt.IssuedAt, rt.ExpiresAt,
-	)
-	if err != nil {
-		return "", nil, fmt.Errorf("sqlstore: insert refresh: %w", err)
+	); err != nil {
+		return fmt.Errorf("sqlstore: insert refresh: %w", err)
 	}
-	return raw, rt, nil
+	return nil
 }
 
 // FindUnconsumed returns the row matching the raw token, but
 // only if it's still active (not consumed, not expired).
 // Detects replay: a row that's already revoked AND has a
 // non-empty replaced_by_id signals "this raw value was used to
-// rotate", and any further use returns ErrReplayDetected.
+// rotate", and any further use returns ErrReplayDetected together
+// with the row, so the caller can end the whole family.
 func (r *RefreshRepo) FindUnconsumed(ctx context.Context, raw string) (*entity.RefreshToken, error) {
 	hash := tokenid.Hash(raw)
 
@@ -153,7 +138,7 @@ func (r *RefreshRepo) FindUnconsumed(ctx context.Context, raw string) (*entity.R
 		return nil, err
 	}
 	if rt.IsRevoked() && rt.ReplacedByID != "" {
-		return nil, entity.ErrReplayDetected
+		return rt, entity.ErrReplayDetected
 	}
 	if rt.IsRevoked() {
 		return nil, entity.ErrRefreshNotFound
@@ -166,39 +151,97 @@ func (r *RefreshRepo) FindUnconsumed(ctx context.Context, raw string) (*entity.R
 	return rt, nil
 }
 
-// Rotate marks the old token consumed and links the new
-// token's id. Idempotency: a second call for the same oldID is
-// a no-op (returns nil) so retries can't accidentally clear
-// replaced_by_id.
-//
-// In multi-DB mode, the routing index maps token_hash → org_id,
-// but Rotate receives token IDs (UUIDs). We fan out over all orgs
-// that have entries in the routing index to find the owning org.
-// This is O(N) where N = number of orgs, but Rotate is called at
-// most once per token use.
-func (r *RefreshRepo) Rotate(ctx context.Context, oldID, newID string) error {
-	now := r.Now().UTC().Format(time.RFC3339Nano)
-
-	tokenDB, err := r.tokenDBByID(ctx, oldID)
+// Rotate replaces the old token with a new one. Both happen in one
+// transaction, and only the first caller gets a new token: everybody
+// else who uses the same old token gets ErrReplayDetected.
+func (r *RefreshRepo) Rotate(ctx context.Context, old *entity.RefreshToken, scopes []string, ttl time.Duration) (string, *entity.RefreshToken, error) {
+	raw, rt, err := r.newRefreshToken(old.ClientRowID, old.ApplicationID, old.UserID, scopes, ttl)
 	if err != nil {
-		// If we can't find it, treat as not-found and skip silently
-		// (idempotent behaviour: already-rotated tokens are absent).
-		if errors.Is(err, entity.ErrRefreshNotFound) {
-			return nil
-		}
-		return fmt.Errorf("sqlstore: rotate find db: %w", err)
+		return "", nil, err
 	}
+	tokenDB, err := r.tokenDBByID(ctx, old.ID)
+	if err != nil {
+		return "", nil, fmt.Errorf("sqlstore: rotate find db: %w", err)
+	}
+	tx, err := tokenDB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("sqlstore: rotate begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
 
-	_, err = tokenDB.ExecContext(ctx,
+	result, err := tx.ExecContext(ctx,
 		`UPDATE oauth_refresh_tokens
 		 SET revoked_at = ?, replaced_by_id = ?
 		 WHERE id = ? AND revoked_at IS NULL`,
-		now, newID, oldID,
+		r.Now().UTC().Format(time.RFC3339Nano), rt.ID, old.ID,
 	)
 	if err != nil {
-		return fmt.Errorf("sqlstore: rotate refresh: %w", err)
+		return "", nil, fmt.Errorf("sqlstore: rotate refresh: %w", err)
 	}
-	return nil
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return "", nil, fmt.Errorf("sqlstore: rotate refresh: %w", err)
+	}
+	if changed == 0 {
+		return "", nil, entity.ErrReplayDetected
+	}
+	if err := insertRefresh(ctx, tx, rt); err != nil {
+		return "", nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, fmt.Errorf("sqlstore: rotate commit: %w", err)
+	}
+	return raw, rt, nil
+}
+
+// UseOnce records a signed renewal token of the older login way and
+// reports whether this was its first use. The row points at itself,
+// so it does not count as a sign-out.
+func (r *RefreshRepo) UseOnce(ctx context.Context, applicationID, userID, token string, expiresAt time.Time) (bool, error) {
+	tokenDB, err := r.tokenDBByApplication(ctx, applicationID)
+	if err != nil {
+		return false, err
+	}
+	id, now := uuid.New().String(), r.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tokenDB.ExecContext(ctx,
+		`INSERT INTO oauth_refresh_tokens
+		 (id, token_hash, client_row_id, application_id, user_id, issued_at, expires_at, revoked_at, replaced_by_id)
+		 VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (token_hash) DO NOTHING`,
+		id, tokenid.Hash(token), applicationID, userID, now, expiresAt.UTC().Format(time.RFC3339Nano), now, id,
+	)
+	if err != nil {
+		return false, fmt.Errorf("sqlstore: record used token: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("sqlstore: record used token: %w", err)
+	}
+	return changed == 1, nil
+}
+
+// SignedOutSince reports whether a refresh token of the user was
+// ended at or after the given time without getting a successor,
+// which happens on sign-out and after a stolen token was used.
+func (r *RefreshRepo) SignedOutSince(ctx context.Context, organizationID, userID string, since time.Time) (bool, error) {
+	tokenDB := r.mainDB
+	if r.resolve != nil {
+		var err error
+		if tokenDB, err = r.resolve(organizationID); err != nil {
+			return false, fmt.Errorf("sqlstore: open org db %s: %w", organizationID, err)
+		}
+	}
+	var signedOut bool
+	// Without zone and fraction, so that the text comparison also
+	// finds a sign-out in the same second.
+	if err := tokenDB.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM oauth_refresh_tokens
+		 WHERE user_id = ? AND replaced_by_id IS NULL AND revoked_at >= ?)`,
+		userID, since.UTC().Format("2006-01-02T15:04:05"),
+	).Scan(&signedOut); err != nil {
+		return false, fmt.Errorf("sqlstore: look for sign-out: %w", err)
+	}
+	return signedOut, nil
 }
 
 // Revoke marks a refresh token consumed without issuing a
@@ -227,12 +270,9 @@ func (r *RefreshRepo) Revoke(ctx context.Context, raw string) error {
 	return nil
 }
 
-// RevokeFamily walks the rotation chain rooted at any member
-// id and revokes every entry. Used when Rotate detects a
-// replay — the whole lineage is compromised so we burn it all.
-//
-// In multi-DB mode, we fan out over all orgs in the routing
-// index to find the owning org (same approach as Rotate).
+// RevokeFamily ends the given token and every token that came after
+// it. Used after a replay: nobody knows who holds the newest token.
+// The tokens before it have been used already.
 func (r *RefreshRepo) RevokeFamily(ctx context.Context, anyMemberID string) error {
 	tokenDB, err := r.tokenDBByID(ctx, anyMemberID)
 	if err != nil {
@@ -241,64 +281,49 @@ func (r *RefreshRepo) RevokeFamily(ctx context.Context, anyMemberID string) erro
 		}
 		return fmt.Errorf("sqlstore: revoke family find db: %w", err)
 	}
-
-	tx, err := tokenDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("sqlstore: family begin: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	// Climb up.
-	root := anyMemberID
-	for i := 0; i < 256; i++ {
-		var parent string
-		err := tx.QueryRowContext(ctx,
-			`SELECT id FROM oauth_refresh_tokens WHERE replaced_by_id = ? LIMIT 1`,
-			root,
-		).Scan(&parent)
-		if errors.Is(err, sql.ErrNoRows) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("sqlstore: walk up: %w", err)
-		}
-		if parent == "" || parent == root {
-			break
-		}
-		root = parent
-	}
-
-	// Walk down marking everything revoked.
-	now := r.Now().UTC().Format(time.RFC3339Nano)
-	current := root
-	for i := 0; i < 256; i++ {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE oauth_refresh_tokens SET revoked_at = ?
-			 WHERE id = ? AND revoked_at IS NULL`,
-			now, current,
-		); err != nil {
-			return fmt.Errorf("sqlstore: revoke node: %w", err)
-		}
-		var next sql.NullString
-		err := tx.QueryRowContext(ctx,
-			`SELECT replaced_by_id FROM oauth_refresh_tokens WHERE id = ? LIMIT 1`,
-			current,
-		).Scan(&next)
-		if errors.Is(err, sql.ErrNoRows) || !next.Valid || next.String == "" {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("sqlstore: walk down: %w", err)
-		}
-		current = next.String
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("sqlstore: family commit: %w", err)
+	if _, err := tokenDB.ExecContext(ctx,
+		`WITH RECURSIVE family (id) AS (
+		   SELECT ?
+		   UNION
+		   SELECT t.replaced_by_id FROM oauth_refresh_tokens t
+		   JOIN family f ON t.id = f.id
+		   WHERE t.replaced_by_id IS NOT NULL
+		 )
+		 UPDATE oauth_refresh_tokens SET revoked_at = ?
+		 WHERE revoked_at IS NULL AND id IN (SELECT id FROM family)`,
+		anyMemberID, r.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return fmt.Errorf("sqlstore: revoke family: %w", err)
 	}
 	return nil
 }
 
 // -- internal routing helpers -----------------------------------------
+
+// tokenDBByApplication returns the DB for the tokens of an application.
+func (r *RefreshRepo) tokenDBByApplication(ctx context.Context, applicationID string) (*sql.DB, error) {
+	if r.resolve == nil {
+		return r.mainDB, nil
+	}
+	var orgID string
+	var err error
+	if r.appResolve != nil {
+		orgID, err = r.appResolve(applicationID)
+	} else {
+		err = r.mainDB.QueryRowContext(ctx,
+			`SELECT org_id FROM application_org_index WHERE application_id = ? LIMIT 1`,
+			applicationID,
+		).Scan(&orgID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sqlstore: lookup org for app %s: %w", applicationID, err)
+	}
+	orgDB, err := r.resolve(orgID)
+	if err != nil {
+		return nil, fmt.Errorf("sqlstore: open org db %s: %w", orgID, err)
+	}
+	return orgDB, nil
+}
 
 // tokenDBByHash returns the DB that owns the token with the given hash.
 // In single-DB mode it returns mainDB. In multi-DB mode it scans all

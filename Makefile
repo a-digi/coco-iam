@@ -30,27 +30,42 @@ else
   $(error Unsupported DEPLOY_GOARCH "$(DEPLOY_GOARCH)" — use amd64 or arm64)
 endif
 
+# zig is the C compiler for the Linux builds. It is downloaded once into
+# versions/tools, so nobody has to install it. For a new version, take the
+# checksums from https://ziglang.org/download/index.json
+ZIG_VERSION := 0.17.1
+ZIG_SHA_aarch64-macos := 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+ZIG_SHA_x86_64-macos := 9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7
+ZIG_SHA_aarch64-linux := a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+ZIG_SHA_x86_64-linux := 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+ZIG_HOST := $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(shell uname -s)))
+ZIG_NAME := zig-$(ZIG_HOST)-$(ZIG_VERSION)
+ZIG := versions/tools/$(ZIG_NAME)/zig
+
+$(ZIG):
+	@[ -n "$(ZIG_SHA_$(ZIG_HOST))" ] || { echo "No zig download for $(ZIG_HOST)."; exit 1; }
+	@mkdir -p versions/tools
+	@echo "Downloading zig $(ZIG_VERSION) (about 55 MB, only the first time)..."
+	@curl -fsSL -o versions/tools/$(ZIG_NAME).tar.xz https://ziglang.org/download/$(ZIG_VERSION)/$(ZIG_NAME).tar.xz
+	@cd versions/tools && echo "$(ZIG_SHA_$(ZIG_HOST))  $(ZIG_NAME).tar.xz" | \
+	    { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; } || \
+	    { rm -f $(ZIG_NAME).tar.xz; echo "The checksum of the zig download is wrong."; exit 1; }
+	@cd versions/tools && tar -xf $(ZIG_NAME).tar.xz && rm $(ZIG_NAME).tar.xz
+
 .PHONY: swag-gen
 swag-gen:
-	@command -v swag >/dev/null 2>&1 || { \
-	    echo "swag not found. Install with: go install github.com/swaggo/swag/cmd/swag@latest"; \
-	    exit 1; \
-	}
-	cd api && swag init -g doc.go -o docs --parseDependency --parseInternal
+	# swag is a tool in api/go.mod, so Go downloads it by itself.
+	cd api && go tool swag init -g doc.go -o docs --parseDependency --parseInternal
 	cp api/docs/swagger.json api/src/swagger/static/swagger.json
 
 .PHONY: build-linux
-build-linux: swag-gen
+build-linux: swag-gen $(ZIG)
 	@mkdir -p versions
 	# Cross-compile to linux/$(DEPLOY_GOARCH). mattn/go-sqlite3
 	# needs CGO, so we need a Linux C compiler on the Mac host.
-	# `zig cc` supplies one — a single lightweight brew install
-	# that ships a self-contained clang + libc for every target.
-	@command -v zig >/dev/null 2>&1 || { \
-	    echo "zig not found. Install with: brew install zig"; \
-	    exit 1; \
-	}
-	cd api && CGO_ENABLED=1 GOOS=linux GOARCH=$(DEPLOY_GOARCH) \
+	# `zig cc` supplies one, with a self-contained clang + libc for
+	# every target.
+	cd api && PATH="$(CURDIR)/versions/tools/$(ZIG_NAME):$$PATH" CGO_ENABLED=1 GOOS=linux GOARCH=$(DEPLOY_GOARCH) \
 	    CC="zig cc -target $(ZIG_TARGET)" \
 	    CXX="zig c++ -target $(ZIG_TARGET)" \
 	    go build -o ../versions/coco-iam-deploy .
@@ -64,13 +79,9 @@ build-geoipupdater:
 	cd api && go build -o ../versions/geoipupdater ./cmd/geoipupdater
 
 .PHONY: build-geoipupdater-linux
-build-geoipupdater-linux:
+build-geoipupdater-linux: $(ZIG)
 	@mkdir -p versions
-	@command -v zig >/dev/null 2>&1 || { \
-	    echo "zig not found. Install with: brew install zig"; \
-	    exit 1; \
-	}
-	cd api && CGO_ENABLED=1 GOOS=linux GOARCH=$(DEPLOY_GOARCH) \
+	cd api && PATH="$(CURDIR)/versions/tools/$(ZIG_NAME):$$PATH" CGO_ENABLED=1 GOOS=linux GOARCH=$(DEPLOY_GOARCH) \
 	    CC="zig cc -target $(ZIG_TARGET)" \
 	    CXX="zig c++ -target $(ZIG_TARGET)" \
 	    go build -o ../versions/geoipupdater-deploy ./cmd/geoipupdater
@@ -197,8 +208,22 @@ deploy-tool-build:
 deploy-build: build-linux build-geoipupdater-linux
 	cd app && npm install && npm run build
 
+# Asks for the SSH password only if the file is missing or empty. Git ignores
+# the file. After a typing mistake, delete it and run make deploy again.
+.PHONY: deploy-ask-password
+deploy-ask-password:
+	@[ -s $(DEPLOY_SSH_PW_FILE) ] || { \
+	    [ -t 0 ] || { echo "$(DEPLOY_SSH_PW_FILE) is missing."; exit 1; }; \
+	    trap 'stty echo' EXIT; trap 'exit 1' INT TERM; \
+	    printf 'SSH password for $(DEPLOY_SSH_TARGET): '; \
+	    stty -echo; IFS= read -r pw; echo; \
+	    [ -n "$$pw" ] || { echo "No password entered."; exit 1; }; \
+	    umask 077; printf '%s' "$$pw" > $(DEPLOY_SSH_PW_FILE); \
+	    echo "Saved in $(DEPLOY_SSH_PW_FILE)."; \
+	}
+
 .PHONY: deploy
-deploy: deploy-tool-build deploy-build
+deploy: deploy-ask-password deploy-tool-build deploy-build
 	./$(DEPLOY_BIN) deploy --config $(DEPLOY_CONFIG) $(FLAGS)
 
 .PHONY: deploy-api

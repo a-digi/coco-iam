@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/a-digi/coco-iam/src/auth/crypto/secretbox"
 	"github.com/a-digi/coco-lift/resource/uri"
 	mailaccounts "github.com/a-digi/coco-notification/mailer"
 	"github.com/a-digi/coco-server/server/request"
@@ -85,6 +86,15 @@ func (h *AdminMailAccountsUpdateHandler) ServeHTTP(reqCtx request.RequestContext
 			response.ErrorResponse(w, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+
+	if req.Password != nil {
+		password, err := secretbox.EncryptMarked(*req.Password)
+		if err != nil {
+			response.ErrorResponse(w, http.StatusInternalServerError, "failed to encrypt password")
+			return
+		}
+		req.Password = &password
 	}
 
 	patch := mailaccounts.Patch{

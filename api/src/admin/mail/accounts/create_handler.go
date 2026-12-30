@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/a-digi/coco-iam/src/auth/crypto/secretbox"
 	mailaccounts "github.com/a-digi/coco-notification/mailer"
 	"github.com/a-digi/coco-server/server/request"
 	"github.com/a-digi/coco-server/server/response"
@@ -78,12 +79,17 @@ func (h *AdminMailAccountsCreateHandler) ServeHTTP(reqCtx request.RequestContext
 		return
 	}
 
+	password, err := secretbox.EncryptMarked(req.Password)
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to encrypt password")
+		return
+	}
 	created, err := store.Create(mailaccounts.Account{
 		Name:      req.Name,
 		Host:      req.Host,
 		Port:      req.Port,
 		Username:  req.Username,
-		Password:  req.Password,
+		Password:  password,
 		FromName:  req.FromName,
 		FromEmail: req.FromEmail,
 		UseTLS:    req.UseTLS,

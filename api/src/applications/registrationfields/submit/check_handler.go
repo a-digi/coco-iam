@@ -84,14 +84,10 @@ func (h *CheckHandler) ServeHTTP(reqCtx request.RequestContext) {
 	result := regfields_entity.CheckResponse{}
 
 	if email != "" {
-		var count int
-		if err := orgDB.QueryRow(
-			`SELECT COUNT(1) FROM users WHERE LOWER(email) = LOWER(?)`, email,
-		).Scan(&count); err != nil {
-			response.ErrorResponse(w, http.StatusInternalServerError, "failed to check email")
-			return
-		}
-		result.Email = &regfields_entity.FieldAvailability{Available: count == 0}
+		// Always available, because the answer would tell everybody who
+		// has an account. The registration accepts a known email too and
+		// sends a mail to its owner.
+		result.Email = &regfields_entity.FieldAvailability{Available: true}
 	}
 
 	if username != "" {

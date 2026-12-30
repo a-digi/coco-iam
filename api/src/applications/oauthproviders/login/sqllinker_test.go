@@ -2,6 +2,7 @@ package login
 
 import (
 	"database/sql"
+	"errors"
 	"testing"
 
 	"github.com/a-digi/coco-iam/src/applications/oauthproviders/entity"
@@ -169,5 +170,31 @@ func TestPickUsername(t *testing.T) {
 				t.Errorf("got %q want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSQLLinker_NoSignInForInactiveOrUnprovenAccounts(t *testing.T) {
+	lk := newSQLLinker(t)
+	db, err := lk.Resolve("org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO users (id, username, email, is_active) VALUES ('off', 'off', 'off@example.com', 0), ('grabbed', 'grabbed', 'victim@example.com', 1), ('ok', 'ok', 'ok@example.com', 1);
+		INSERT INTO user_oauth_identities (id, user_id, provider, provider_sub, email_at_link, email_verified_at_link) VALUES
+			('1', 'off', 'google', 'sub-off', 'off@example.com', 1),
+			('2', 'grabbed', 'github', 'sub-attacker', 'Victim@example.com', 0),
+			('3', 'gone', 'google', 'sub-gone', 'gone@example.com', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"sub-off", "sub-gone"} {
+		if _, _, err := lk.FindByIdentity("org", entity.ProviderGoogle, sub); !errors.Is(err, ErrUserInactive) {
+			t.Errorf("%s: want ErrUserInactive, got %v", sub, err)
+		}
+	}
+	for email, want := range map[string]error{"off@example.com": ErrUserInactive, "victim@example.com": ErrUntrustedEmail, "ok@example.com": nil} {
+		if _, ok, err := lk.FindByEmail("org", email); !errors.Is(err, want) || ok != (want == nil) {
+			t.Errorf("%s: want %v, got %v %v", email, want, ok, err)
+		}
 	}
 }

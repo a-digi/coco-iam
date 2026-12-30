@@ -121,6 +121,9 @@ func (h *GroupMembersAddHandler) ServeHTTP(reqCtx request.RequestContext) {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusNotFound, "user not found")
 		return
 	}
+	if !callerMayAddToGroup(reqCtx, caller, groupID) {
+		return
+	}
 	// Idempotent insert — a unique index on (user_id, group_id)
 	// already exists in the schema.
 	if _, err := caller.OrgDB.Exec(

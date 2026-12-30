@@ -13,6 +13,7 @@ import (
 	"github.com/a-digi/coco-iam/config/di"
 	"github.com/a-digi/coco-iam/config/routes"
 	"github.com/a-digi/coco-iam/src/activation"
+	"github.com/a-digi/coco-iam/src/auth/crypto/secretbox"
 	archives_persistent "github.com/a-digi/coco-iam/src/admin/security/archives/repository/persistent"
 	loginlog_persistent "github.com/a-digi/coco-iam/src/admin/security/loginlog/repository/persistent"
 	scans_persistent "github.com/a-digi/coco-iam/src/admin/security/scans/repository/persistent"
@@ -101,6 +102,11 @@ func main() {
 				os.Exit(1)
 			}
 		}
+		if err := secretbox.UseKeyFile("./data/db/master.key"); err != nil {
+			fmt.Printf("Master key not available: %v\n", err)
+			os.Exit(1)
+		}
+
 		migrationsPath, err := config.ExtractMigrationsToTemp()
 		if err != nil {
 			fmt.Printf("Migrationen konnten nicht extrahiert werden: %v\n", err)
@@ -519,7 +525,9 @@ func main() {
 		mailSettingsStore := notsettings.NewStore(mailDB)
 		mailAccountsStore := mailer.NewStore(mailDB)
 		mailSettingsResolver := notsettings.NewResolver(mailSettingsStore, mailAccountsStore, mailCfg, log)
-		smtpSender.SetConfigProvider(func() mailer.Config { return mailSettingsResolver.Config() })
+		smtpSender.SetConfigProvider(func() mailer.Config {
+			return iam_notification.WithPlainPassword(mailSettingsResolver.Config(), log)
+		})
 
 		// Org/app-scoped mail resolution — wraps the resolver above with
 		// organization and application tiers. Global behavior is unchanged

@@ -74,7 +74,7 @@ func (r *ScopedResolver) Config(orgID, appID string) mailer.Config {
 			r.log.Warning("notification: org %s: fetch active account failed: %v", orgID, err)
 		}
 	}
-	return r.global.Config()
+	return WithPlainPassword(r.global.Config(), r.log)
 }
 
 // TemplateForEvent returns the template name bound to event: the
@@ -241,10 +241,10 @@ func (r *ScopedResolver) ResolveSender(_ context.Context, ref coconotification.S
 	if err != nil {
 		return nil, fmt.Errorf("notification: account %q lookup failed: %w", ref.Name, err)
 	}
-	return mailer.New(mailer.Config{
+	return mailer.New(WithPlainPassword(mailer.Config{
 		Host: acc.Host, Port: acc.Port, Username: acc.Username, Password: acc.Password, UseTLS: acc.UseTLS,
 		From: coconotification.Address{Name: acc.FromName, Email: acc.FromEmail},
-	}, r.log), nil
+	}, r.log), r.log), nil
 }
 
 // orgDB opens the org's own users.db, or (false) if orgID is empty,

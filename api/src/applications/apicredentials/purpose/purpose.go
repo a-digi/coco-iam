@@ -11,10 +11,13 @@ package purpose
 type Purpose string
 
 const (
-	// SecurityKeyRead lets a credential GET the application's RSA
-	// signing keys — both the public and private endpoints under
-	// `/a/{org}/{ws}/{app}/security-key`.
+	// SecurityKeyRead lets a credential GET the application's public RSA
+	// signing keys under `/a/{org}/{ws}/{app}/security-key`.
 	SecurityKeyRead Purpose = "security_key:read"
+	// PrivateSecurityKeyRead lets a credential GET the active private key
+	// under `/a/{org}/{ws}/{app}/security-key/private`. Whoever has this
+	// key can create tokens for every user of the application.
+	PrivateSecurityKeyRead Purpose = "security_key:private:read"
 )
 
 // String returns the raw purpose string for storage / comparison.

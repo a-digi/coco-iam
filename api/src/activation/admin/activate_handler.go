@@ -6,11 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/a-digi/coco-iam/config"
 	"github.com/a-digi/coco-iam/src/activation"
-	user_acl_repo "github.com/a-digi/coco-iam/src/admin/acl/repository"
-	"github.com/a-digi/coco-iam/src/auth/oauth"
-	oauth_lib "github.com/a-digi/coco-oauth/oauth"
 	oauth_model "github.com/a-digi/coco-oauth/oauth/model"
 	"github.com/a-digi/coco-server/server/request"
 	"github.com/a-digi/coco-server/server/response"
@@ -98,22 +94,7 @@ func (h *ActivateHandler) ServeHTTP(reqCtx request.RequestContext) {
 	// users have no login path yet — the response carries no user data
 	// by design (we don't echo back the resolved email/username).
 	if result.UserType == activation.UserTypeAdmin {
-		manager := ctx.GetDatabaseManager()
-		if manager != nil {
-			aclRepo := user_acl_repo.NewUserAclRepository(manager)
-			scopes, scopeErr := aclRepo.FindUserScopes(result.UserID)
-			if scopeErr == nil && len(scopes) > 0 {
-				cfgBytes, cErr := config.ReadConfigFile("config.json")
-				if cErr == nil {
-					cfg, lerr := oauth_lib.LoadAuthConfigFromBytes(cfgBytes)
-					if lerr == nil {
-						if tok, tErr := oauth.IssueToken(cfg, result.UserID, scopes); tErr == nil {
-							out.Token = &tok
-						}
-					}
-				}
-			}
-		}
+		out.Token = tokenAfterPassword(ctx.GetDatabaseManager(), result.UserID)
 	}
 
 	response.SuccessResponse(w, http.StatusOK, out)

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,6 +135,7 @@ func TestRenewAppToken_EmptyRefreshTokenIsBadRequest(t *testing.T) {
 		staticKey(nil),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 400, "refresh_token is required")
@@ -142,11 +144,14 @@ func TestRenewAppToken_EmptyRefreshTokenIsBadRequest(t *testing.T) {
 func TestRenewAppToken_TamperedSignatureIsUnauthorized(t *testing.T) {
 	key := testKey(t)
 	token := signRefresh(t, key, validClaims(""))
-	// Flip the last byte to invalidate the signature.
-	tampered := token[:len(token)-1] + "A"
-	if tampered == token {
-		tampered = token[:len(token)-1] + "B"
+	// Change the first character of the signature: the last one has
+	// unused bits, so another character there can mean the same.
+	i := strings.LastIndexByte(token, '.') + 1
+	changed := "A"
+	if token[i] == 'A' {
+		changed = "B"
 	}
+	tampered := token[:i] + changed + token[i+1:]
 
 	_, err := renewAppToken(
 		tampered,
@@ -155,6 +160,7 @@ func TestRenewAppToken_TamperedSignatureIsUnauthorized(t *testing.T) {
 		staticKey(&key.PublicKey),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 401, "invalid refresh token")
@@ -172,6 +178,7 @@ func TestRenewAppToken_WrongKeyRejected(t *testing.T) {
 		staticKey(&otherKey.PublicKey),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 401, "")
@@ -193,6 +200,7 @@ func TestRenewAppToken_MissingKidHeaderRejected(t *testing.T) {
 		staticKey(&key.PublicKey),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 401, "missing kid header")
@@ -217,6 +225,7 @@ func TestRenewAppToken_StolenAccessTokenInRefreshSlotRejected(t *testing.T) {
 		staticKey(&key.PublicKey),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 401, "not a refresh token")
@@ -237,6 +246,7 @@ func TestRenewAppToken_MissingSubjectRejected(t *testing.T) {
 		staticKey(&key.PublicKey),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 401, "missing subject")
@@ -259,6 +269,7 @@ func TestRenewAppToken_ExpiredBeyondGraceRejected(t *testing.T) {
 		staticKey(&key.PublicKey),
 		(&cannedMint{}).fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 401, "expired")
@@ -282,6 +293,7 @@ func TestRenewAppToken_ExpiredWithinGraceIsAccepted(t *testing.T) {
 		staticKey(&key.PublicKey),
 		mint.fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	if err != nil {
@@ -309,6 +321,7 @@ func TestRenewAppToken_HappyPathMintsWithStrippedRefreshScope(t *testing.T) {
 		func(appID, userID string) map[string][]string {
 			return map[string][]string{"admin:read": {"resource-1"}}
 		},
+		allowAll,
 		time.Now(),
 	)
 	if err != nil {
@@ -353,6 +366,7 @@ func TestRenewAppToken_RefreshOnlyScopeFallsBackToUserMe(t *testing.T) {
 		staticKey(&key.PublicKey),
 		mint.fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -374,6 +388,7 @@ func TestRenewAppToken_MintErrorIsPassedThrough(t *testing.T) {
 		staticKey(&key.PublicKey),
 		mint.fn(),
 		noResources,
+		allowAll,
 		time.Now(),
 	)
 	assertRenewError(t, err, 500, "signing broken")
@@ -400,4 +415,35 @@ func stringSliceEqual(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func allowAll(_, _, _ string, _ time.Time) error { return nil }
+
+func TestRenewAppToken_RefusedRenewalGivesNoTokens(t *testing.T) {
+	key := testKey(t)
+	token := signRefresh(t, key, validClaims(""))
+	for name, tc := range map[string]struct {
+		answer     error
+		wantStatus int
+	}{
+		"not allowed":      {&RenewError{Status: 401, Message: "invalid refresh token"}, 401},
+		"check has failed": {errors.New("database is gone"), 500},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mint := &cannedMint{}
+			var gotUser, gotToken string
+			_, err := renewAppToken(token, "app-id", oauth_lib.AuthConfig{}, staticKey(&key.PublicKey), mint.fn(), noResources,
+				func(_, userID, signedPart string, _ time.Time) error {
+					gotUser, gotToken = userID, signedPart
+					return tc.answer
+				}, time.Now())
+			assertRenewError(t, err, tc.wantStatus, "")
+			if mint.calledWith.subject != "" {
+				t.Error("tokens were made although the renewal was refused")
+			}
+			if gotUser != "user-123" || gotToken != token[:strings.LastIndexByte(token, '.')] {
+				t.Errorf("asked for user %q with token %q", gotUser, gotToken)
+			}
+		})
+	}
 }

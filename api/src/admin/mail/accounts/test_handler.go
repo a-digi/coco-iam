@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	iam_notification "github.com/a-digi/coco-iam/src/notification"
 	"github.com/a-digi/coco-lift/resource/uri"
 	iam_mail "github.com/a-digi/coco-notification"
 	mailaccounts "github.com/a-digi/coco-notification/mailer"
@@ -91,7 +92,7 @@ func (h *AdminMailAccountsTestHandler) ServeHTTP(reqCtx request.RequestContext) 
 		From:     iam_mail.Address{Name: acc.FromName, Email: acc.FromEmail},
 	}
 	log := reqCtx.GetDI().GetLogger()
-	mailer := mailsmtp.New(cfg, log)
+	mailer := mailsmtp.New(iam_notification.WithPlainPassword(cfg, log), log)
 
 	msg := iam_mail.Message{
 		From:     cfg.From,

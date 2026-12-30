@@ -14,7 +14,7 @@ func TestBuildDiscovery_PopulatesEndpoints(t *testing.T) {
 		"/a/acme/prod/web",
 		[]string{"openid", "email", "profile"},
 	)
-	if meta.Issuer != "https://iam.example" {
+	if meta.Issuer != "https://iam.example/a/acme/prod/web" {
 		t.Errorf("issuer: %q", meta.Issuer)
 	}
 	if !strings.HasSuffix(meta.AuthorizationEndpoint, "/a/acme/prod/web/oauth/authorize") {
@@ -73,7 +73,7 @@ func TestDiscoveryHandler_ServesJSON(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out.Issuer != "https://iam.example" {
+	if out.Issuer != "https://iam.example/a/acme/prod/web" {
 		t.Errorf("issuer: %q", out.Issuer)
 	}
 }

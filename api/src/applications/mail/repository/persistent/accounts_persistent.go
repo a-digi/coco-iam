@@ -15,6 +15,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+
+	"github.com/a-digi/coco-iam/src/auth/crypto/secretbox"
 )
 
 var (
@@ -54,6 +56,10 @@ func (r *AppMailAccountsPersistentRepo) Create(a AppMailAccountWrite) (string, e
 	if a.ID == "" {
 		a.ID = newUUID()
 	}
+	password, err := secretbox.EncryptMarked(a.Password)
+	if err != nil {
+		return "", fmt.Errorf("app mail account: encrypt password: %w", err)
+	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return "", fmt.Errorf("app mail account: begin tx: %w", err)
@@ -73,7 +79,7 @@ func (r *AppMailAccountsPersistentRepo) Create(a AppMailAccountWrite) (string, e
 		`INSERT INTO app_mail_smtp_accounts
 		 (id, application_id, name, host, port, username, password, from_name, from_email, use_tls, is_active, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-		a.ID, r.appID, a.Name, a.Host, a.Port, a.Username, a.Password, a.FromName, a.FromEmail, a.UseTLS, a.IsActive,
+		a.ID, r.appID, a.Name, a.Host, a.Port, a.Username, password, a.FromName, a.FromEmail, a.UseTLS, a.IsActive,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -92,11 +98,15 @@ func (r *AppMailAccountsPersistentRepo) Create(a AppMailAccountWrite) (string, e
 // the patch onto the existing row (via the query repo) — this method
 // does a full write, not a partial merge.
 func (r *AppMailAccountsPersistentRepo) Update(a AppMailAccountWrite) error {
+	password, err := secretbox.EncryptMarked(a.Password)
+	if err != nil {
+		return fmt.Errorf("app mail account: encrypt password: %w", err)
+	}
 	res, err := r.db.Exec(
 		`UPDATE app_mail_smtp_accounts
 		 SET host = ?, port = ?, username = ?, password = ?, from_name = ?, from_email = ?, use_tls = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND application_id = ?`,
-		a.Host, a.Port, a.Username, a.Password, a.FromName, a.FromEmail, a.UseTLS, a.ID, r.appID,
+		a.Host, a.Port, a.Username, password, a.FromName, a.FromEmail, a.UseTLS, a.ID, r.appID,
 	)
 	if err != nil {
 		return fmt.Errorf("app mail account: update: %w", err)

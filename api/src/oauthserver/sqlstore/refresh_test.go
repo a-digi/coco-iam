@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -19,6 +20,12 @@ func openRefreshDB(t *testing.T) *sql.DB {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
+	createRefreshTable(t, db)
+	return db
+}
+
+func createRefreshTable(t *testing.T, db *sql.DB) {
+	t.Helper()
 	if _, err := db.Exec(`
 		CREATE TABLE oauth_refresh_tokens (
 		    id              TEXT PRIMARY KEY,
@@ -35,7 +42,6 @@ func openRefreshDB(t *testing.T) *sql.DB {
 	`); err != nil {
 		t.Fatalf("schema: %v", err)
 	}
-	return db
 }
 
 func TestRefreshRepo_MintAndFindUnconsumed(t *testing.T) {
@@ -67,15 +73,21 @@ func TestRefreshRepo_FindUnconsumed_MissReturnsSentinel(t *testing.T) {
 func TestRefreshRepo_RotateMarksOldConsumedLinkedToNew(t *testing.T) {
 	r := NewRefreshRepo(openRefreshDB(t))
 	raw1, rec1, _ := r.Mint(context.Background(), "client-1", "app-1", "user-1", []string{"openid"}, time.Hour)
-	_, rec2, _ := r.Mint(context.Background(), "client-1", "app-1", "user-1", []string{"openid"}, time.Hour)
-	if err := r.Rotate(context.Background(), rec1.ID, rec2.ID); err != nil {
+	raw2, rec2, err := r.Rotate(context.Background(), rec1, []string{"openid"}, time.Hour)
+	if err != nil {
 		t.Fatalf("Rotate: %v", err)
+	}
+	if got, err := r.FindUnconsumed(context.Background(), raw2); err != nil || got.ID != rec2.ID {
+		t.Errorf("new token: got %+v, %v", got, err)
 	}
 	// Old token raw should no longer find as unconsumed AND
 	// the record carries replaced_by_id, signalling replay.
-	_, err := r.FindUnconsumed(context.Background(), raw1)
+	old, err := r.FindUnconsumed(context.Background(), raw1)
 	if !errors.Is(err, entity.ErrReplayDetected) {
-		t.Errorf("want ErrReplayDetected on old token reuse, got %v", err)
+		t.Fatalf("want ErrReplayDetected on old token reuse, got %v", err)
+	}
+	if old == nil || old.ID != rec1.ID || old.ReplacedByID != rec2.ID {
+		t.Errorf("a replay must come with the row, got %+v", old)
 	}
 }
 
@@ -112,38 +124,111 @@ func TestRefreshRepo_ExpiredTokenIsMissing(t *testing.T) {
 	}
 }
 
-func TestRefreshRepo_RevokeFamilyWalksChain(t *testing.T) {
-	// Build a chain: T0 -> T1 -> T2 (each the rotated child
-	// of the previous), then RevokeFamily with the middle id.
-	// All three must end up revoked.
+func TestRefreshRepo_RevokeFamilyEndsTheNewestToken(t *testing.T) {
+	// 300 renewals: a session of a few days, renewed every 15 minutes.
 	r := NewRefreshRepo(openRefreshDB(t))
 	ctx := context.Background()
-	_, rec0, _ := r.Mint(ctx, "c", "app", "u", []string{"openid"}, time.Hour)
-	_, rec1, _ := r.Mint(ctx, "c", "app", "u", []string{"openid"}, time.Hour)
-	_, rec2, _ := r.Mint(ctx, "c", "app", "u", []string{"openid"}, time.Hour)
-	if err := r.Rotate(ctx, rec0.ID, rec1.ID); err != nil {
-		t.Fatalf("rotate 0->1: %v", err)
+	_, first, _ := r.Mint(ctx, "c", "app", "u", []string{"openid"}, time.Hour)
+	other, _, _ := r.Mint(ctx, "c", "app", "u", []string{"openid"}, time.Hour)
+	newest, current := "", first
+	for range 300 {
+		var err error
+		if newest, current, err = r.Rotate(ctx, current, []string{"openid"}, time.Hour); err != nil {
+			t.Fatalf("Rotate: %v", err)
+		}
 	}
-	if err := r.Rotate(ctx, rec1.ID, rec2.ID); err != nil {
-		t.Fatalf("rotate 1->2: %v", err)
-	}
-	if err := r.RevokeFamily(ctx, rec1.ID); err != nil {
+	if err := r.RevokeFamily(ctx, first.ID); err != nil {
 		t.Fatalf("RevokeFamily: %v", err)
 	}
-
-	// Each row's revoked_at should now be set.
-	for _, id := range []string{rec0.ID, rec1.ID, rec2.ID} {
-		var revoked sql.NullString
-		if err := openRefreshAssertRevoked(t, r, id, &revoked); err != nil {
-			t.Fatalf("query revoke state for %s: %v", id, err)
-		}
-		if !revoked.Valid {
-			t.Errorf("row %s should be revoked after RevokeFamily", id)
-		}
+	if _, err := r.FindUnconsumed(ctx, newest); !errors.Is(err, entity.ErrRefreshNotFound) {
+		t.Errorf("the newest token must be ended, got %v", err)
+	}
+	if _, err := r.FindUnconsumed(ctx, other); err != nil {
+		t.Errorf("another session must stay, got %v", err)
 	}
 }
 
-func openRefreshAssertRevoked(t *testing.T, r *RefreshRepo, id string, out *sql.NullString) error {
+func TestRefreshRepo_RotateAtTheSameMomentGivesOneToken(t *testing.T) {
+	r := NewRefreshRepo(openRefreshFile(t))
+	_, old, err := r.Mint(context.Background(), "c", "app", "u", []string{"openid"}, time.Hour)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	results := make(chan error, 10)
+	for range cap(results) {
+		go func() {
+			_, _, err := r.Rotate(context.Background(), old, []string{"openid"}, time.Hour)
+			results <- err
+		}()
+	}
+	given := 0
+	for range cap(results) {
+		switch err := <-results; {
+		case err == nil:
+			given++
+		case !errors.Is(err, entity.ErrReplayDetected):
+			t.Errorf("want ErrReplayDetected, got %v", err)
+		}
+	}
+	if given != 1 {
+		t.Errorf("want 1 new token, got %d", given)
+	}
+}
+
+func TestRefreshRepo_UseOnce(t *testing.T) {
+	r := NewRefreshRepo(openRefreshDB(t))
+	ctx, end := context.Background(), time.Now().Add(time.Hour)
+	for i, want := range []bool{true, false, false} {
+		if first, err := r.UseOnce(ctx, "app", "u", "signed-token", end); err != nil || first != want {
+			t.Errorf("use %d: got %v, %v", i+1, first, err)
+		}
+	}
+	if first, err := r.UseOnce(ctx, "app", "u", "other-token", end); err != nil || !first {
+		t.Errorf("other token: got %v, %v", first, err)
+	}
+	if out, err := r.SignedOutSince(ctx, "org", "u", time.Now().Add(-time.Hour)); err != nil || out {
+		t.Errorf("a used token is no sign-out: got %v, %v", out, err)
+	}
+}
+
+func TestRefreshRepo_SignedOutSince(t *testing.T) {
+	r := NewRefreshRepo(openRefreshDB(t))
+	ctx := context.Background()
+	start := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := start
+	r.Now = func() time.Time { return now }
+	check := func(when, user string, since time.Time, want bool) {
+		t.Helper()
+		if got, err := r.SignedOutSince(ctx, "org", user, since); err != nil || got != want {
+			t.Errorf("%s: got %v, %v", when, got, err)
+		}
+	}
+	_, old, _ := r.Mint(ctx, "c", "app", "u", []string{"openid"}, time.Hour)
+	now = start.Add(time.Minute)
+	raw, _, err := r.Rotate(ctx, old, []string{"openid"}, time.Hour)
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	check("after a renewal", "u", start, false)
+	now = start.Add(2*time.Minute + 300*time.Millisecond)
+	if err := r.Revoke(ctx, raw); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	check("session from before the sign-out", "u", start, true)
+	check("session from the same second", "u", start.Add(2*time.Minute), true)
+	check("session from after the sign-out", "u", start.Add(3*time.Minute), false)
+	check("another person", "other", start, false)
+}
+
+// openRefreshFile returns a database with several connections, which
+// the database in memory cannot have.
+func openRefreshFile(t *testing.T) *sql.DB {
 	t.Helper()
-	return r.mainDB.QueryRow(`SELECT revoked_at FROM oauth_refresh_tokens WHERE id = ?`, id).Scan(out)
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "oauth.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	createRefreshTable(t, db)
+	return db
 }

@@ -3,6 +3,7 @@ package authentication
 import (
 	"crypto/rsa"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/a-digi/coco-iam/src/auth/oauth"
@@ -31,6 +32,12 @@ type MintTokensFunc func(
 // storage on every renew. Returning nil is a valid result — it just
 // means none of the caller's scopes are resource-constrained.
 type LoadResourceIDsFunc func(appID, userID string) map[string][]string
+
+// AllowRenewalFunc decides whether the user may renew with this token
+// now. It returns a *RenewError to refuse. token is the signed part
+// without the signature, because a signature can be written in more
+// than one way.
+type AllowRenewalFunc func(appID, userID, token string, expiresAt time.Time) error
 
 // RenewError classifies why a renew failed so the HTTP handler can
 // return the right status code + obfuscated user message. The core
@@ -62,6 +69,7 @@ func renewAppToken(
 	loadPublicKey LoadPublicKeyFunc,
 	mint MintTokensFunc,
 	loadResourceIDs LoadResourceIDsFunc,
+	allowRenewal AllowRenewalFunc,
 	now time.Time,
 ) (oauth.LoginTokenResponse, error) {
 	if refreshToken == "" {
@@ -113,11 +121,22 @@ func renewAppToken(
 
 	// 15-min grace past `exp` so a target that saw a 401 right at
 	// expiry still gets a new pair without forcing re-login.
-	if expF, ok := claims["exp"].(float64); ok {
-		expiry := time.Unix(int64(expF), 0)
-		if expiry.Add(renewGrace).Before(now) {
-			return oauth.LoginTokenResponse{}, &RenewError{Status: 401, Message: "refresh token expired"}
+	expF, ok := claims["exp"].(float64)
+	if !ok {
+		return oauth.LoginTokenResponse{}, &RenewError{Status: 401, Message: "refresh token has no expiry"}
+	}
+	lastUse := time.Unix(int64(expF), 0).Add(renewGrace)
+	if lastUse.Before(now) {
+		return oauth.LoginTokenResponse{}, &RenewError{Status: 401, Message: "refresh token expired"}
+	}
+
+	signedPart := refreshToken[:strings.LastIndexByte(refreshToken, '.')]
+	if err := allowRenewal(appID, sub, signedPart, lastUse); err != nil {
+		var refused *RenewError
+		if errors.As(err, &refused) {
+			return oauth.LoginTokenResponse{}, refused
 		}
+		return oauth.LoginTokenResponse{}, &RenewError{Status: 500, Message: "could not check the renewal"}
 	}
 
 	// New access token inherits the original scopes minus the

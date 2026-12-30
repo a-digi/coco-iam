@@ -129,6 +129,9 @@ func setupE2E(t *testing.T) (
 	authorize := &oauthserver.AuthorizeHandler{
 		ApplicationIDFromRequest: appResolver,
 		Clients: clients, Codes: codes, Consents: consents, Auth: auth,
+		UserMayUseApplication: func(context.Context, string, string) (bool, error) {
+			return true, nil
+		},
 		LoginRedirectURL: func(_ *http.Request, returnTo string) string {
 			return "https://login.example/sign-in?return_to=" + url.QueryEscape(returnTo)
 		},
@@ -141,6 +144,12 @@ func setupE2E(t *testing.T) (
 		Refresh:                  refresh,
 		Claims:                   claimsReader,
 		Signer:                   signer,
+		UserMayUseApplication: func(context.Context, string, string) (bool, error) {
+			return true, nil
+		},
+		LoadUserRoles: func(context.Context, string, string) ([]string, error) {
+			return nil, nil
+		},
 	}
 	userinfo := &oauthserver.UserinfoHandler{
 		ApplicationIDFromRequest: appResolver,
@@ -361,8 +370,7 @@ func TestE2E_FullAuthorizationCodeFlow(t *testing.T) {
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	// Fresh handler instance per request — see TokenHandler docs.
-	tokenHandler2 := *token
-	(&tokenHandler2).ServeHTTP(rec, r)
+	token.ServeHTTP(rec, r)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh: want 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -396,8 +404,7 @@ func TestE2E_FullAuthorizationCodeFlow(t *testing.T) {
 		}.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
-	tokenHandler3 := *token
-	(&tokenHandler3).ServeHTTP(rec, r)
+	token.ServeHTTP(rec, r)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("revoked refresh should be rejected with 400, got %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -418,8 +425,7 @@ func TestE2E_FullAuthorizationCodeFlow(t *testing.T) {
 		}.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
-	tokenHandler4 := *token
-	(&tokenHandler4).ServeHTTP(rec, r)
+	token.ServeHTTP(rec, r)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("replayed refresh should be rejected with 400, got %d body=%s", rec.Code, rec.Body.String())
 	}

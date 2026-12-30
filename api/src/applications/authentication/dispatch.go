@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/a-digi/coco-iam/src/applications/loginpage"
@@ -20,6 +23,32 @@ import (
 // Login is already a latency-sensitive user interaction — no point
 // letting a slow callback wedge it.
 const dispatchTimeout = 10 * time.Second
+
+// dispatchClient follows no redirect, because the tokens and the login secret
+// would go to the new address too. It also refuses link-local addresses, where
+// cloud servers offer their own credentials. Private addresses stay allowed,
+// because an application often runs on the same server or network.
+var dispatchClient = &http.Client{
+	Timeout:       dispatchTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: &http.Transport{
+		TLSHandshakeTimeout: dispatchTimeout,
+		// Checks the address after the DNS lookup.
+		DialContext: (&net.Dialer{Timeout: dispatchTimeout, Control: refuseLinkLocal}).DialContext,
+	},
+}
+
+func refuseLinkLocal(_, address string, _ syscall.RawConn) error {
+	target, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return err
+	}
+	ip := target.Addr().Unmap()
+	if ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("address %s is not allowed", ip)
+	}
+	return nil
+}
 
 // dispatchRedirect calls the application's configured URL using the
 // admin-picked method, attaching Authorization / X-Login-Secret /
@@ -59,8 +88,7 @@ func dispatchRedirect(settings loginpage.Settings, accessToken, refreshToken str
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: dispatchTimeout}
-	resp, err := client.Do(req)
+	resp, err := dispatchClient.Do(req)
 	if err != nil {
 		// Unwrap network-level errors (connection refused, DNS failure,
 		// timeout) into a human-readable message so the end-user sees

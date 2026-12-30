@@ -138,13 +138,12 @@ func TestSmoke_CreateListUpdateDelete(t *testing.T) {
 		"allow_registration": true,
 	}
 
-	// Create. The framework's SuccessResponse hardcodes 200 even
-	// when the handler asked for 201 — we just confirm success.
+	// Create.
 	rec := serveReq(t, di, http.MethodPost,
 		"/api/v1/applications/{id:app-1}/oauth-providers",
 		createBody, &CreateHandler{})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("create: want 200, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	var created adminView
 	decodeMessage(t, rec, &created)

@@ -5,7 +5,7 @@
 // (encrypt-at-rest, e.g. via secretbox) and own which population the
 // secret belongs to.
 //
-// The actual time-step/HMAC comparison in Validate is delegated to
+// The actual HMAC comparison in MatchedStep is delegated to
 // github.com/pquerna/otp — reinventing that math by hand is not worth
 // the risk versus a well-audited library. Secret and provisioning-URI
 // generation are simple enough to own directly.
@@ -66,20 +66,22 @@ func ProvisioningURI(secret, issuer, accountLabel string) string {
 	return u.String()
 }
 
-// Validate reports whether code is a valid TOTP code for secret at
-// the current time, tolerating up to skew time-steps of clock drift
-// in either direction (skew=1 means the previous, current, and next
-// 30s window all count — do not widen this casually, it directly
-// trades security for convenience).
-func Validate(secret, code string, skew uint) bool {
-	ok, err := totp.ValidateCustom(code, secret, time.Now().UTC(), totp.ValidateOpts{
-		Period:    Period,
-		Skew:      skew,
-		Digits:    otp.DigitsSix,
-		Algorithm: otp.AlgorithmSHA1,
-	})
-	if err != nil {
-		return false
+// MatchedStep returns the time step whose code is code, tolerating up to skew
+// steps of clock drift in either direction (skew=1 means the previous,
+// current, and next 30s window all count — do not widen this casually, it
+// directly trades security for convenience). The caller stores the step, so
+// that a code works only once.
+func MatchedStep(secret, code string, skew int64) (int64, bool) {
+	current := time.Now().Unix() / Period
+	for step := current - skew; step <= current+skew; step++ {
+		ok, err := totp.ValidateCustom(code, secret, time.Unix(step*Period, 0).UTC(), totp.ValidateOpts{
+			Period:    Period,
+			Digits:    otp.DigitsSix,
+			Algorithm: otp.AlgorithmSHA1,
+		})
+		if err == nil && ok {
+			return step, true
+		}
 	}
-	return ok
+	return 0, false
 }

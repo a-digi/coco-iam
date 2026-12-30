@@ -6,7 +6,8 @@
 // No authentication — form values are collected from an unauthenticated
 // visitor. The handler either creates a new organisation user (sending an
 // activation email) or maps an existing user to the application ACL
-// (sending a notification email). Both paths return HTTP 202 with the
+// without any role (sending a notification email). It never changes the
+// profile or a role of an existing user. Both paths return HTTP 202 with the
 // same body to prevent user enumeration.
 package submit
 
@@ -173,11 +174,8 @@ func (h *RegisterHandler) ServeHTTP(reqCtx request.RequestContext) {
 			}
 		}
 
-		if pvErr := writeProfileValues(profileDB.Connector.DB, existingUserID, info.ID, fields, body.Fields); pvErr != nil {
-			if log := ctx.GetLogger(); log != nil {
-				log.Warning("register: write profile values for existing user %s: %v", existingUserID, pvErr)
-			}
-		}
+		// The submitted values are not saved: everybody can send this
+		// form with the email of somebody else.
 
 		loginURL := "/login/a/" +
 			url.PathEscape(orgSlug) + "/" +

@@ -8,6 +8,7 @@ import (
 
 	lift_api "github.com/a-digi/coco-lift/resource"
 	event "github.com/a-digi/coco-lift/resource/event"
+	"github.com/a-digi/coco-lift/resource/rest"
 	acl_entity "github.com/a-digi/coco-iam/src/admin/acl/entity"
 	admin_groups_entity "github.com/a-digi/coco-iam/src/admin/groups/entity"
 	application_admin "github.com/a-digi/coco-iam/src/applications/admin"
@@ -35,6 +36,10 @@ var (
 	apiResourceHandlerOnce     sync.Once
 )
 
+func newGroupMember() interface{} { return &admin_groups_entity.AdminGroupMember{} }
+
+var groupMember = rest.RestRequest[interface{}]{Entity: newGroupMember}
+
 func GetApiResourceHandler() *lift_api.ApiResourceHandler {
 	apiResourceHandlerOnce.Do(func() {
 		apiResourceHandlerInstance = &lift_api.ApiResourceHandler{
@@ -61,7 +66,18 @@ func GetApiResourceHandler() *lift_api.ApiResourceHandler {
 					},
 				},
 				"admin_group_members": {
-					Entity: func() interface{} { return &admin_groups_entity.AdminGroupMember{} },
+					Entity: newGroupMember,
+					CustomHandlers: map[string]func(reqCtx request.RequestContext){
+						http.MethodPost: admin_acl.CheckGroupRoles(func(reqCtx request.RequestContext) {
+							(&rest.PostResourceHandler[interface{}]{RestRequest: groupMember}).ServeHTTP(reqCtx, nil)
+						}),
+						http.MethodPatch: admin_acl.CheckGroupRoles(func(reqCtx request.RequestContext) {
+							(&rest.PatchResourceHandler[interface{}]{RestRequest: groupMember}).ServeHTTP(reqCtx, nil)
+						}),
+						http.MethodPut: admin_acl.CheckGroupRoles(func(reqCtx request.RequestContext) {
+							(&rest.PutResourceHandler[interface{}]{RestRequest: groupMember}).ServeHTTP(reqCtx, nil)
+						}),
+					},
 				},
 				"admin_acl": {
 					Entity: func() interface{} { return &acl_entity.AdminAcl{} },

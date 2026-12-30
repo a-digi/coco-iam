@@ -6,6 +6,7 @@ import (
 
 	"github.com/a-digi/coco-lift/resource/uri"
 	"github.com/a-digi/coco-iam/src/activation"
+	"github.com/a-digi/coco-iam/src/admin/acl"
 	user_entity "github.com/a-digi/coco-iam/src/admin/users/entity"
 	jwt_token "github.com/a-digi/coco-iam/src/auth/security/jwt"
 	db "github.com/a-digi/coco-orm/orm"
@@ -66,6 +67,9 @@ func (h *AdminUserSendActivationHandler) ServeHTTP(reqCtx request.RequestContext
 		return
 	}
 	user := users[0]
+	if !acl.CallerMayChange(reqCtx, w, user.ID, user.IsSuperAdmin) {
+		return
+	}
 
 	if user.IsActive {
 		response.ErrorResponse(w, http.StatusBadRequest, "user account is already active")

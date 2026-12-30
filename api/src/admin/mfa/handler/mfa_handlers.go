@@ -81,12 +81,13 @@ func (h *MfaStatusHandler) ServeHTTP(reqCtx request.RequestContext) {
 type MfaEnrollHandler struct{}
 
 // @Summary     Start TOTP enrollment for the current admin
-// @Description Generates a new secret and provisioning URI. Not enabled until /confirm succeeds. Calling again before confirming replaces the pending secret.
+// @Description Generates a new secret and provisioning URI. Not enabled until /confirm succeeds. Calling again before confirming replaces the pending secret. Refused while MFA is enabled.
 // @Tags        admin-me
 // @Produce     json
 // @Security    BearerAuth
 // @Success     200 {object} mfa_entity.MfaEnrollSuccess
 // @Failure     401 {object} response.ErrorBody
+// @Failure     409 {object} response.ErrorBody "MFA is already enabled"
 // @Failure     500 {object} response.ErrorBody
 // @Router      /admin/users/me/mfa/enroll [post]
 func (h *MfaEnrollHandler) ServeHTTP(reqCtx request.RequestContext) {
@@ -115,6 +116,10 @@ func (h *MfaEnrollHandler) ServeHTTP(reqCtx request.RequestContext) {
 
 	p := mfa_persistent.NewAdminMfaPersistentRepo(db)
 	if err := p.UpsertPendingSecret(adminUserID, secretEnc); err != nil {
+		if errors.Is(err, mfa_persistent.ErrAlreadyEnabled) {
+			response.ErrorResponse(w, http.StatusConflict, "MFA is already enabled, disable it first")
+			return
+		}
 		response.ErrorResponse(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -164,18 +169,26 @@ func (h *MfaConfirmHandler) ServeHTTP(reqCtx request.RequestContext) {
 		return
 	}
 
+	// Otherwise a stolen session could get new recovery codes here without
+	// the password.
+	if row.IsEnabled {
+		response.ErrorResponse(w, http.StatusConflict, "MFA is already enabled")
+		return
+	}
+
 	secret, err := secretbox.Decrypt(row.SecretEnc)
 	if err != nil {
 		response.ErrorResponse(w, http.StatusInternalServerError, "failed to decrypt secret: "+err.Error())
 		return
 	}
-	if !totp.Validate(secret, body.Code, 1) {
+	step, valid := totp.MatchedStep(secret, body.Code, 1)
+	if !valid {
 		response.ErrorResponse(w, http.StatusBadRequest, "invalid code")
 		return
 	}
 
 	p := mfa_persistent.NewAdminMfaPersistentRepo(db)
-	if err := p.Confirm(adminUserID); err != nil {
+	if err := p.Confirm(adminUserID, row.SecretEnc, step); err != nil {
 		response.ErrorResponse(w, http.StatusInternalServerError, err.Error())
 		return
 	}

@@ -61,20 +61,19 @@ type CodeStore interface {
 type RefreshStore interface {
 	Mint(ctx context.Context, clientRowID, applicationID, userID string, scopes []string, ttl time.Duration) (raw string, record *entity.RefreshToken, err error)
 	// FindUnconsumed returns the record iff it exists, is not
-	// yet consumed, and hasn't expired. Any fault state returns
-	// ErrRefreshNotFound.
+	// yet consumed, and hasn't expired. A token that was already
+	// replaced returns ErrReplayDetected together with its record,
+	// any other fault state ErrRefreshNotFound.
 	FindUnconsumed(ctx context.Context, raw string) (*entity.RefreshToken, error)
-	// Rotate marks the old record consumed and links it to the
-	// new record's id. A later second-use of the old token is
-	// caught via the replaced_by_id chain and reported as
+	// Rotate replaces the old token with a new one in one step.
+	// Only the first caller succeeds, any other one gets
 	// ErrReplayDetected.
-	Rotate(ctx context.Context, oldID, newID string) error
+	Rotate(ctx context.Context, old *entity.RefreshToken, scopes []string, ttl time.Duration) (raw string, record *entity.RefreshToken, err error)
 	// Revoke marks a specific refresh token consumed WITHOUT
 	// issuing a replacement. Called by the revocation handler.
 	Revoke(ctx context.Context, raw string) error
-	// RevokeFamily marks every refresh row derived from the
-	// given refresh-id's lineage as revoked. Called when a
-	// replay is detected (the whole chain is compromised).
+	// RevokeFamily ends the given token and all its successors.
+	// Called when a replay is detected.
 	RevokeFamily(ctx context.Context, anyMemberID string) error
 }
 

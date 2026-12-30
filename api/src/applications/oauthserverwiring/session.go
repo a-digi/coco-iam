@@ -154,18 +154,30 @@ func (s *SessionStore) tag(payload []byte) []byte {
 // by delegating to a SessionStore.
 type SessionAuthenticator struct {
 	Store *SessionStore
+	// SignedOutSince reports whether the user signed out at or after
+	// the given time. The cookie itself stays in the browser after a
+	// sign-out, because the application signs out without the browser.
+	// Without this function no session is accepted.
+	SignedOutSince func(ctx context.Context, organizationID, userID string, since time.Time) (bool, error)
 }
 
 // CurrentUser implements oauthserver.UserAuthenticator. Returns
 // ("", "", nil) when no session is present so the authorize
 // handler treats it as "redirect to login" rather than an
 // internal failure.
-func (a *SessionAuthenticator) CurrentUser(_ context.Context, info oauthserver.RequestInfo) (string, string, error) {
-	if a.Store == nil || strings.TrimSpace(info.CookieValue) == "" {
+func (a *SessionAuthenticator) CurrentUser(ctx context.Context, info oauthserver.RequestInfo) (string, string, error) {
+	if a.Store == nil || a.SignedOutSince == nil || strings.TrimSpace(info.CookieValue) == "" {
 		return "", "", nil
 	}
 	p, err := a.Store.Verify(info.CookieValue)
 	if err != nil {
+		return "", "", nil
+	}
+	signedOut, err := a.SignedOutSince(ctx, p.OrganizationID, p.UserID, time.Unix(p.IssuedAt, 0))
+	if err != nil {
+		return "", "", fmt.Errorf("oauthserverwiring: check sign-out: %w", err)
+	}
+	if signedOut {
 		return "", "", nil
 	}
 	return p.UserID, p.OrganizationID, nil

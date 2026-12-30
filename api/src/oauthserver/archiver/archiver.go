@@ -1,5 +1,5 @@
 // Package archiver sweeps per-org oauth.db files every 10 minutes,
-// moving expired and consumed token rows into dated SQLite archive
+// moving expired token rows into dated SQLite archive
 // files under data/db/organization/<orgID>/oauth/archives/.
 //
 // Archive DB layout:
@@ -32,7 +32,7 @@ const (
 	archiveSubDir        = "oauth/archives"
 )
 
-// Archiver periodically moves expired/consumed token rows from each
+// Archiver periodically moves expired token rows from each
 // org's oauth.db into a dated archive file.
 type Archiver struct {
 	reg     *dbregistry.OrgOAuthDBRegistry
@@ -122,16 +122,17 @@ func (a *Archiver) sweepOrg(orgDB *sql.DB, orgID string, now time.Time) error {
 		return fmt.Errorf("archive authorization_codes: %w", err)
 	}
 
-	// Archive refresh tokens that are revoked OR expired.
+	// Archive expired refresh tokens. Used and revoked ones stay until
+	// then, otherwise a second use would not be noticed.
 	if err := archiveRows(orgDB, archiveDB,
 		`SELECT id, token_hash, client_row_id, application_id, user_id,
 		        scopes, issued_at, expires_at, revoked_at, replaced_by_id
-		 FROM oauth_refresh_tokens WHERE revoked_at IS NOT NULL OR expires_at < ?`,
+		 FROM oauth_refresh_tokens WHERE expires_at < ?`,
 		`INSERT OR IGNORE INTO oauth_refresh_tokens
 		 (id, token_hash, client_row_id, application_id, user_id,
 		  scopes, issued_at, expires_at, revoked_at, replaced_by_id)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		`DELETE FROM oauth_refresh_tokens WHERE revoked_at IS NOT NULL OR expires_at < ?`,
+		`DELETE FROM oauth_refresh_tokens WHERE expires_at < ?`,
 		expiredCutoff,
 	); err != nil {
 		return fmt.Errorf("archive refresh_tokens: %w", err)

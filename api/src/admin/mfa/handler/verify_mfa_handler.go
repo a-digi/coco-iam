@@ -74,13 +74,18 @@ func (h *VerifyMfaHandler) ServeHTTP(reqCtx request.RequestContext) {
 		return
 	}
 
-	if row.LockedUntil != nil && time.Now().UTC().Before(*row.LockedUntil) {
+	now := time.Now()
+	allowed, err := p.CountAttempt(adminUserID, maxFailedAttempts, now, now.Add(lockoutDuration))
+	if err != nil {
+		response.ErrorResponse(w, http.StatusInternalServerError, "failed to count the attempt")
+		return
+	}
+	if !allowed {
 		response.ErrorResponse(w, http.StatusTooManyRequests, "too many failed attempts — try again later")
 		return
 	}
 
 	if !verifyCode(q, p, adminUserID, row.SecretEnc, body.Code) {
-		recordFailureAndMaybeLock(p, adminUserID, row.FailedAttempts)
 		loginlog.Record(reqCtx, adminUserID, fetchAdminUsername(db, adminUserID), false, "mfa_failed")
 		response.ErrorResponse(w, http.StatusBadRequest, "invalid code")
 		return
@@ -92,6 +97,11 @@ func (h *VerifyMfaHandler) ServeHTTP(reqCtx request.RequestContext) {
 	}
 
 	manager := reqCtx.GetDI().GetDatabaseManager()
+	var isActive bool
+	if err := db.QueryRow(`SELECT is_active FROM admin_users WHERE id = ?`, adminUserID).Scan(&isActive); err != nil || !isActive {
+		response.ErrorResponse(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	aclRepo := user_acl_repo.NewUserAclRepository(manager)
 	scopes, err := aclRepo.FindUserScopes(adminUserID)
 	if err != nil {
@@ -125,11 +135,15 @@ func (h *VerifyMfaHandler) ServeHTTP(reqCtx request.RequestContext) {
 
 // verifyCode tries the submitted value as a TOTP code first, then as
 // an unused recovery code — consuming the matching recovery code so
-// it can never be replayed. Returns false if neither matches.
+// it can never be replayed. A TOTP code also works only once. Returns false
+// if neither matches.
 func verifyCode(q *mfa_query.AdminMfaQueryRepo, p *mfa_persistent.AdminMfaPersistentRepo, adminUserID, secretEnc, code string) bool {
 	secret, err := secretbox.Decrypt(secretEnc)
-	if err == nil && totp.Validate(secret, code, 1) {
-		return true
+	if err == nil {
+		if step, ok := totp.MatchedStep(secret, code, 1); ok {
+			unused, err := p.UseStep(adminUserID, step)
+			return err == nil && unused
+		}
 	}
 
 	codes, err := q.FindUnusedRecoveryCodes(adminUserID)
@@ -138,22 +152,8 @@ func verifyCode(q *mfa_query.AdminMfaQueryRepo, p *mfa_persistent.AdminMfaPersis
 	}
 	for _, rc := range codes {
 		if bcrypt.VerifyPassword(rc.CodeHash, code) == nil {
-			_ = p.MarkRecoveryCodeUsed(rc.ID)
-			return true
+			return p.MarkRecoveryCodeUsed(rc.ID) == nil
 		}
 	}
 	return false
-}
-
-// recordFailureAndMaybeLock increments the failure counter and, if
-// this failure reaches maxFailedAttempts, sets a lockUntil
-// lockoutDuration from now. previousCount is the failed_attempts
-// value already on the row before this attempt.
-func recordFailureAndMaybeLock(p *mfa_persistent.AdminMfaPersistentRepo, adminUserID string, previousCount int) {
-	var lockUntil *time.Time
-	if previousCount+1 >= maxFailedAttempts {
-		t := time.Now().UTC().Add(lockoutDuration)
-		lockUntil = &t
-	}
-	_ = p.RecordFailedAttempt(adminUserID, lockUntil)
 }

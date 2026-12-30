@@ -2,6 +2,7 @@ package oauthserverwiring
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -51,8 +52,10 @@ func TestSessionStore_RoundTrip(t *testing.T) {
 func TestSessionStore_TamperedTagRejected(t *testing.T) {
 	s := newStore(t)
 	cookie, _ := s.Issue("user-1", "org-1")
-	// Flip the last character of the cookie value (the tag).
-	tampered := cookie.Value[:len(cookie.Value)-1] + flipB64Char(cookie.Value[len(cookie.Value)-1])
+	// The first character of the tag: the last one has unused bits, so
+	// another character there can mean the same tag.
+	i := strings.Index(cookie.Value, ".") + 1
+	tampered := cookie.Value[:i] + flipB64Char(cookie.Value[i]) + cookie.Value[i+1:]
 	if _, err := s.Verify(tampered); err == nil {
 		t.Error("tampered tag must fail verify")
 	}
@@ -104,7 +107,7 @@ func TestSessionStore_EmptyValueRejected(t *testing.T) {
 }
 
 func TestSessionAuthenticator_NoCookieReturnsEmpty(t *testing.T) {
-	a := &SessionAuthenticator{Store: newStore(t)}
+	a := &SessionAuthenticator{Store: newStore(t), SignedOutSince: signedOut(false, nil)}
 	user, org, err := a.CurrentUser(context.Background(), oauthserver.RequestInfo{})
 	if err != nil {
 		t.Errorf("no cookie should not error, got %v", err)
@@ -117,7 +120,7 @@ func TestSessionAuthenticator_NoCookieReturnsEmpty(t *testing.T) {
 func TestSessionAuthenticator_HappyPath(t *testing.T) {
 	store := newStore(t)
 	cookie, _ := store.Issue("user-1", "org-1")
-	a := &SessionAuthenticator{Store: store}
+	a := &SessionAuthenticator{Store: store, SignedOutSince: signedOut(false, nil)}
 	user, org, err := a.CurrentUser(context.Background(), oauthserver.RequestInfo{CookieValue: cookie.Value})
 	if err != nil {
 		t.Fatalf("CurrentUser: %v", err)
@@ -140,4 +143,27 @@ func flipB64Char(c byte) string {
 		return "B"
 	}
 	return "A"
+}
+
+func signedOut(answer bool, err error) func(context.Context, string, string, time.Time) (bool, error) {
+	return func(context.Context, string, string, time.Time) (bool, error) { return answer, err }
+}
+
+func TestSessionAuthenticator_AfterSignOutThereIsNoSession(t *testing.T) {
+	store := newStore(t)
+	cookie, _ := store.Issue("user-1", "org-1")
+	info := oauthserver.RequestInfo{CookieValue: cookie.Value}
+
+	a := &SessionAuthenticator{Store: store, SignedOutSince: signedOut(true, nil)}
+	if user, _, err := a.CurrentUser(context.Background(), info); err != nil || user != "" {
+		t.Errorf("signed out: got %q, %v", user, err)
+	}
+	a.SignedOutSince = signedOut(false, errors.New("database is gone"))
+	if user, _, err := a.CurrentUser(context.Background(), info); err == nil || user != "" {
+		t.Errorf("failed check: got %q, %v", user, err)
+	}
+	a.SignedOutSince = nil
+	if user, _, _ := a.CurrentUser(context.Background(), info); user != "" {
+		t.Errorf("no check connected: got %q", user)
+	}
 }

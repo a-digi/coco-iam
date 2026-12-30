@@ -11,6 +11,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/a-digi/coco-iam/src/auth/crypto/secretbox"
 )
 
 // ErrNotFound is returned by Get / GetByName when no row matches.
@@ -131,6 +133,9 @@ func scanAccountRow(r scannableAccount) (*AppMailAccount, error) {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("app mail account: scan: %w", err)
+	}
+	if a.Password, err = secretbox.DecryptMarked(a.Password); err != nil {
+		return nil, fmt.Errorf("app mail account: decrypt password: %w", err)
 	}
 	return &a, nil
 }

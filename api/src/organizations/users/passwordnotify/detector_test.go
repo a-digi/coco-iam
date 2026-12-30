@@ -31,14 +31,6 @@ CREATE TABLE user_auth_password (
 );
 `
 
-const schemaUserNotifyPrefs = `
-CREATE TABLE user_password_notify_prefs (
-	user_id     TEXT NOT NULL PRIMARY KEY,
-	notify_days TEXT NOT NULL DEFAULT '[]',
-	updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-`
-
 const schemaUserNotifyLog = `
 CREATE TABLE user_password_notify_log (
 	id                   TEXT NOT NULL PRIMARY KEY,
@@ -70,7 +62,6 @@ func freshOrgDB(t *testing.T) *sql.DB {
 	for _, ddl := range []string{
 		schemaUsers,
 		schemaUserAuthPassword,
-		schemaUserNotifyPrefs,
 		schemaUserNotifyLog,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
@@ -136,20 +127,6 @@ func insertOrgChangedAt(t *testing.T, db *sql.DB, userID string, changedAt time.
 	return scanned
 }
 
-func setOrgNotifyDays(t *testing.T, db *sql.DB, userID string, days []int) {
-	t.Helper()
-	raw, _ := json.Marshal(days)
-	_, err := db.Exec(
-		`INSERT INTO user_password_notify_prefs (user_id, notify_days)
-		 VALUES (?, ?)
-		 ON CONFLICT(user_id) DO UPDATE SET notify_days = excluded.notify_days`,
-		userID, string(raw),
-	)
-	if err != nil {
-		t.Fatalf("setOrgNotifyDays: %v", err)
-	}
-}
-
 func insertOrgNotifyLog(t *testing.T, db *sql.DB, userID, changedAt string, daysBefore int) {
 	t.Helper()
 	_, err := db.Exec(
@@ -180,9 +157,10 @@ func (noopLogger) Warning(format string, args ...interface{}) {}
 func (noopLogger) Error(format string, args ...interface{})   {}
 func (noopLogger) Close()                                     {}
 
-func makeExpiryRules(days int) userrules.RuleSet {
+func makePasswordRules(expiryDays int, notifyDays []int) userrules.RuleSet {
 	rs := userrules.Defaults()
-	rs.Password.ExpiryDays = days
+	rs.Password.ExpiryDays = expiryDays
+	rs.Password.NotifyDays = notifyDays
 	return rs
 }
 
@@ -192,10 +170,9 @@ func TestOrgDetector_TTLDisabled_NothingPublished(t *testing.T) {
 	orgDB := freshOrgDB(t)
 	insertOrgUser(t, orgDB, "u1", "u1@example.com", "user1")
 	insertOrgChangedAt(t, orgDB, "u1", time.Now().UTC().Add(-25*24*time.Hour))
-	setOrgNotifyDays(t, orgDB, "u1", []int{7})
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(0), // disabled
+		"org1": makePasswordRules(0, []int{7}), // disabled
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
@@ -206,21 +183,20 @@ func TestOrgDetector_TTLDisabled_NothingPublished(t *testing.T) {
 	}
 }
 
-func TestOrgDetector_NoPrefs_NothingPublished(t *testing.T) {
+func TestOrgDetector_NoNotifyDays_NothingPublished(t *testing.T) {
 	orgDB := freshOrgDB(t)
 	insertOrgUser(t, orgDB, "u2", "u2@example.com", "user2")
 	insertOrgChangedAt(t, orgDB, "u2", time.Now().UTC().Add(-25*24*time.Hour))
-	// No prefs
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(30),
+		"org1": makePasswordRules(30, nil),
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
 	d.scanOrg(t.Context(), "org1", orgDB)
 
 	if len(rec.calls) != 0 {
-		t.Errorf("expected 0 publishes (no prefs), got %d", len(rec.calls))
+		t.Errorf("expected 0 publishes (no notify days), got %d", len(rec.calls))
 	}
 }
 
@@ -228,10 +204,9 @@ func TestOrgDetector_WindowNotReached_NothingPublished(t *testing.T) {
 	orgDB := freshOrgDB(t)
 	insertOrgUser(t, orgDB, "u3", "u3@example.com", "user3")
 	insertOrgChangedAt(t, orgDB, "u3", time.Now().UTC().Add(-10*24*time.Hour))
-	setOrgNotifyDays(t, orgDB, "u3", []int{7})
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(90),
+		"org1": makePasswordRules(90, []int{7}),
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
@@ -246,10 +221,9 @@ func TestOrgDetector_WindowReached_Published(t *testing.T) {
 	orgDB := freshOrgDB(t)
 	insertOrgUser(t, orgDB, "u4", "u4@example.com", "user4")
 	insertOrgChangedAt(t, orgDB, "u4", time.Now().UTC().Add(-24*24*time.Hour))
-	setOrgNotifyDays(t, orgDB, "u4", []int{7})
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(30),
+		"org1": makePasswordRules(30, []int{7}),
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
@@ -264,11 +238,10 @@ func TestOrgDetector_AlreadySent_NotPublishedAgain(t *testing.T) {
 	orgDB := freshOrgDB(t)
 	insertOrgUser(t, orgDB, "u5", "u5@example.com", "user5")
 	changedAt := insertOrgChangedAt(t, orgDB, "u5", time.Now().UTC().Add(-24*24*time.Hour))
-	setOrgNotifyDays(t, orgDB, "u5", []int{7})
 	insertOrgNotifyLog(t, orgDB, "u5", changedAt, 7)
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(30),
+		"org1": makePasswordRules(30, []int{7}),
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
@@ -287,10 +260,9 @@ func TestOrgDetector_PasswordChanged_ResetsLog(t *testing.T) {
 
 	// New changed_at (recent, within expiry window)
 	insertOrgChangedAt(t, orgDB, "u6", time.Now().UTC().Add(-24*24*time.Hour))
-	setOrgNotifyDays(t, orgDB, "u6", []int{7})
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(30),
+		"org1": makePasswordRules(30, []int{7}),
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
@@ -305,10 +277,9 @@ func TestOrgDetector_MultipleNotifyDays_EachFires(t *testing.T) {
 	orgDB := freshOrgDB(t)
 	insertOrgUser(t, orgDB, "u7", "u7@example.com", "user7")
 	insertOrgChangedAt(t, orgDB, "u7", time.Now().UTC().Add(-29*24*time.Hour-12*time.Hour))
-	setOrgNotifyDays(t, orgDB, "u7", []int{1, 7})
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(30),
+		"org1": makePasswordRules(30, []int{1, 7}),
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}
@@ -325,16 +296,14 @@ func TestOrgDetector_TwoOrgs_Isolated(t *testing.T) {
 	orgDB1 := freshOrgDB(t)
 	insertOrgUser(t, orgDB1, "u8", "u8@example.com", "user8")
 	insertOrgChangedAt(t, orgDB1, "u8", time.Now().UTC().Add(-24*24*time.Hour))
-	setOrgNotifyDays(t, orgDB1, "u8", []int{7})
 
 	orgDB2 := freshOrgDB(t)
 	insertOrgUser(t, orgDB2, "u9", "u9@example.com", "user9")
 	insertOrgChangedAt(t, orgDB2, "u9", time.Now().UTC().Add(-24*24*time.Hour))
-	setOrgNotifyDays(t, orgDB2, "u9", []int{7})
 
 	store := orgStoreFromFunc(map[string]userrules.RuleSet{
-		"org1": makeExpiryRules(30),
-		"org2": makeExpiryRules(0), // disabled
+		"org1": makePasswordRules(30, []int{7}),
+		"org2": makePasswordRules(0, []int{7}), // disabled
 	})
 	rec := &publishRecorder{}
 	d := &OrgDetector{orgStore: store, queueMgr: rec, log: noopLogger{}}

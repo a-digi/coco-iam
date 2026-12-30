@@ -22,6 +22,7 @@ import (
 
 	"github.com/a-digi/coco-iam/src/applications/publicapi/auth"
 	"github.com/a-digi/coco-iam/src/auth/crypto/bcrypt"
+	"github.com/a-digi/coco-iam/src/userrules"
 	"github.com/a-digi/coco-server/server/request"
 	"github.com/a-digi/coco-server/server/response"
 )
@@ -221,6 +222,18 @@ func (h *UsersCreateHandler) ServeHTTP(reqCtx request.RequestContext) {
 
 	orgID := caller.OrganizationID
 
+	rules, err := userRulesOf(reqCtx, caller)
+	if err != nil {
+		response.ErrorResponse(reqCtx.GetWriter(), http.StatusInternalServerError, err.Error())
+		return
+	}
+	if violations := userrules.Validate(rules, userrules.Input{
+		Username: body.Username, Email: body.Email, Password: body.Password,
+	}); len(violations) > 0 {
+		response.ErrorResponse(reqCtx.GetWriter(), http.StatusBadRequest, strings.Join(violations, " "))
+		return
+	}
+
 	hash, err := bcrypt.HashPassword(body.Password, bcrypt.DefaultCost)
 	if err != nil {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusInternalServerError, "password hash failed")
@@ -311,6 +324,9 @@ func (h *UsersPatchHandler) ServeHTTP(reqCtx request.RequestContext) {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusNotFound, "user not found")
 		return
 	}
+	if !callerMayChangeUser(reqCtx, caller, userID) {
+		return
+	}
 	var body patchUserBody
 	if err := reqCtx.BindJSON(&body); err != nil {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusBadRequest, "invalid JSON body")
@@ -376,6 +392,9 @@ func (h *UsersPasswordHandler) ServeHTTP(reqCtx request.RequestContext) {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusNotFound, "user not found")
 		return
 	}
+	if !callerMayChangeUser(reqCtx, caller, userID) {
+		return
+	}
 	var body passwordBody
 	if err := reqCtx.BindJSON(&body); err != nil {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusBadRequest, "invalid JSON body")
@@ -383,6 +402,9 @@ func (h *UsersPasswordHandler) ServeHTTP(reqCtx request.RequestContext) {
 	}
 	if body.Password == "" {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusBadRequest, "password is required")
+		return
+	}
+	if !passwordFollowsRules(reqCtx, caller, orgDB, userID, body.Password) {
 		return
 	}
 	hash, err := bcrypt.HashPassword(body.Password, bcrypt.DefaultCost)
@@ -393,9 +415,9 @@ func (h *UsersPasswordHandler) ServeHTTP(reqCtx request.RequestContext) {
 	// The upsert here covers both "user already has a password row"
 	// (the common case) and users seeded without a password row.
 	if _, err := orgDB.Exec(
-		`INSERT INTO user_auth_password (user_id, password)
-		 VALUES (?, ?)
-		 ON CONFLICT(user_id) DO UPDATE SET password = excluded.password`,
+		`INSERT INTO user_auth_password (user_id, password, changed_at)
+		 VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(user_id) DO UPDATE SET password = excluded.password, changed_at = CURRENT_TIMESTAMP`,
 		userID, hash,
 	); err != nil {
 		response.ErrorResponse(reqCtx.GetWriter(), http.StatusInternalServerError, err.Error())

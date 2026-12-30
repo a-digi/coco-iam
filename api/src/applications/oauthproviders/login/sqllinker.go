@@ -71,6 +71,16 @@ func (l *SQLLinker) FindByIdentity(orgID string, provider entity.Provider, sub s
 		}
 		return "", false, err
 	}
+	var isActive bool
+	if err := db.QueryRow(`SELECT is_active FROM users WHERE id = ?`, id.UserID).Scan(&isActive); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, ErrUserInactive
+		}
+		return "", false, fmt.Errorf("sqllinker: read user: %w", err)
+	}
+	if !isActive {
+		return "", false, ErrUserInactive
+	}
 	return id.UserID, true, nil
 }
 
@@ -87,15 +97,32 @@ func (l *SQLLinker) FindByEmail(orgID, email string) (string, bool, error) {
 		return "", false, nil
 	}
 	var userID string
+	var isActive bool
 	err = db.QueryRow(
-		`SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1`,
+		`SELECT id, is_active FROM users WHERE LOWER(email) = ? LIMIT 1`,
 		email,
-	).Scan(&userID)
+	).Scan(&userID, &isActive)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("sqllinker: find by email: %w", err)
+	}
+	if !isActive {
+		return "", false, ErrUserInactive
+	}
+	// An account that was created with an unproven email may belong to
+	// somebody else. Linking would let two people into the same account.
+	var unproven bool
+	if err := db.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM user_oauth_identities
+		 WHERE user_id = ? AND email_verified_at_link = 0 AND LOWER(email_at_link) = ?)`,
+		userID, email,
+	).Scan(&unproven); err != nil {
+		return "", false, fmt.Errorf("sqllinker: read identities: %w", err)
+	}
+	if unproven {
+		return "", false, ErrUntrustedEmail
 	}
 	return userID, true, nil
 }

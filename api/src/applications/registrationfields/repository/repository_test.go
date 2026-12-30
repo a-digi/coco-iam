@@ -66,6 +66,7 @@ func freshRepo(t *testing.T) (*Repository, *sql.DB) {
 			max_value INTEGER,
 			options_json TEXT NOT NULL DEFAULT '[]',
 			regex TEXT NOT NULL DEFAULT '',
+			system_field_name TEXT CHECK (system_field_name IN ('email','username') OR system_field_name IS NULL),
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);
